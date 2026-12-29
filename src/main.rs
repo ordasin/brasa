@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 mod adlx;
 mod gpu;
+mod profiles;
 mod ui;
 mod window;
 
@@ -23,6 +24,14 @@ pub struct State {
     /// Registro en curso a un archivo CSV.
     pub log: Option<(Arc<std::fs::File>, std::path::PathBuf)>,
     pub notice: Option<String>,
+    /// Carpeta de los perfiles; vacia si no se puede usar.
+    pub dir: Option<std::path::PathBuf>,
+    pub profiles: Vec<profiles::Profile>,
+    /// Los perfiles han cambiado y hay que guardarlos.
+    pub save_profiles: bool,
+    /// Ruta del juego cuyo perfil esta puesto.
+    pub playing: Option<String>,
+    pub quit: bool,
     pub info: gpu::Info,
     pub features: Vec<gpu::Feature>,
     pub history: std::collections::VecDeque<gpu::Metrics>,
@@ -78,24 +87,49 @@ fn main() -> eframe::Result {
             .with_icon(egui::IconData { rgba: window::icon_rgba(window::ICON), width: window::ICON, height: window::ICON }),
         ..Default::default()
     };
-    eframe::run_native(
+    let mut start = State::default();
+    if let Some(dir) = std::env::var_os("APPDATA").map(|d| std::path::Path::new(&d).join(APP)) {
+        match profiles::load(&dir) {
+            Ok(p) => (start.profiles, start.dir) = (p, Some(dir)),
+            // Sin poder leerlos tampoco se guardan: se perderian los que ya hay.
+            Err(e) => start.notice = Some(format!("No se pueden leer tus perfiles: {e}")),
+        }
+    }
+    let state = Arc::new(Mutex::new(start));
+    let worker = Arc::new(Mutex::new(None));
+    let (shared, handle) = (state.clone(), worker.clone());
+    let result = eframe::run_native(
         APP,
         options,
-        Box::new(|cc| {
-            let state = Arc::new(Mutex::new(State::default()));
-            let (shared, ctx) = (state.clone(), cc.egui_ctx.clone());
-            let worker = std::thread::spawn(move || sample(&shared, &ctx));
-            Ok(Box::new(ui::Ui::new(&cc.egui_ctx, state, worker.thread().clone())))
+        Box::new(move |cc| {
+            let (state, ctx) = (shared.clone(), cc.egui_ctx.clone());
+            let thread = std::thread::spawn(move || sample(&state, &ctx));
+            let ui = ui::Ui::new(&cc.egui_ctx, shared, thread.thread().clone());
+            *handle.lock().unwrap_or_else(PoisonError::into_inner) = Some(thread);
+            Ok(Box::new(ui))
         }),
-    )
+    );
+    // Al salir con un juego abierto hay que devolver los ajustes antes de terminar.
+    lock(&state).quit = true;
+    if let Some(thread) = worker.lock().unwrap_or_else(PoisonError::into_inner).take() {
+        thread.thread().unpark();
+        let limit = Instant::now() + Duration::from_secs(5);
+        while !thread.is_finished() && Instant::now() < limit {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+    result
 }
 
 /// Hilo unico que habla con el driver. Si la conexion se pierde, avisa y vuelve a intentarlo.
 fn sample(state: &Mutex<State>, ctx: &egui::Context) {
     loop {
         let end = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| session(state, ctx)));
-        let error = end.unwrap_or_else(|_| "Fallo interno al leer el driver".into());
+        let Some(error) = end.unwrap_or_else(|_| Some("Fallo interno al leer el driver".into())) else { return };
         let mut s = lock(state);
+        if s.quit {
+            return;
+        }
         s.requests.clear();
         s.error = Some(format!("{error}. Reintentando…"));
         drop(s);
@@ -104,11 +138,11 @@ fn sample(state: &Mutex<State>, ctx: &egui::Context) {
     }
 }
 
-/// Atiende a la ventana hasta que el driver deja de responder; devuelve el motivo.
-fn session(state: &Mutex<State>, ctx: &egui::Context) -> String {
+/// Atiende a la ventana hasta que el driver deja de responder y devuelve el motivo, o `None` si hay que salir.
+fn session(state: &Mutex<State>, ctx: &egui::Context) -> Option<String> {
     let gpu = match gpu::Gpu::open() {
         Ok(g) => g,
-        Err(e) => return e,
+        Err(e) => return Some(e),
     };
     let info = gpu.info();
     {
@@ -118,7 +152,25 @@ fn session(state: &Mutex<State>, ctx: &egui::Context) -> String {
     let mut last_features: Option<Instant> = None;
     let mut next_metrics = Instant::now();
     let (mut answered, mut silent) = (false, 0);
+    // Si Brasa se cerro a la fuerza con un juego abierto, aqui se retoma y se deshace.
+    let dir = lock(state).dir.clone();
+    let mut active = dir.as_deref().and_then(profiles::load_active);
+    let mut next_games = Instant::now();
     loop {
+        if let Some(dir) = &dir {
+            let quit = lock(state).quit;
+            if quit || Instant::now() >= next_games {
+                next_games = Instant::now() + Duration::from_secs(1);
+                if games(state, dir, &gpu, &mut active, quit) {
+                    let features = gpu.features();
+                    lock(state).features = features;
+                    ctx.request_repaint();
+                }
+            }
+        }
+        if lock(state).quit {
+            return None;
+        }
         let (requests, wanted, interval, log) = {
             let mut s = lock(state);
             let interval = if s.interval > 0.0 { s.interval } else { 1.0 };
@@ -144,7 +196,7 @@ fn session(state: &Mutex<State>, ctx: &egui::Context) -> String {
             if metrics.is_empty() {
                 silent += 1;
                 if answered && silent >= 3 {
-                    return "El driver dejó de responder".into();
+                    return Some("El driver dejó de responder".into());
                 }
             } else {
                 (answered, silent) = (true, 0);
@@ -176,6 +228,87 @@ fn session(state: &Mutex<State>, ctx: &egui::Context) -> String {
         // La ventana despierta este hilo en cuanto se pulsa un interruptor.
         std::thread::park_timeout(Duration::from_millis(100));
     }
+}
+
+/// Guarda los perfiles y pone o quita el del juego abierto. Devuelve si cambio algo en el driver.
+fn games(state: &Mutex<State>, dir: &std::path::Path, gpu: &gpu::Gpu, active: &mut Option<profiles::Active>, quit: bool) -> bool {
+    let (list, save) = {
+        let mut s = lock(state);
+        (s.profiles.clone(), std::mem::take(&mut s.save_profiles))
+    };
+    let tell = |text: String| lock(state).notice = Some(text);
+    if save && let Err(e) = profiles::save(dir, &list) {
+        tell(format!("No se pudieron guardar los perfiles: {e}"));
+    }
+    let mut paths: Vec<String> = list.iter().map(|p| p.path.clone()).collect();
+    paths.extend(active.iter().map(|a| a.profile.path.clone()));
+    if paths.is_empty() {
+        return false;
+    }
+    // Sin la lista de procesos no se sabe nada: mejor no tocar.
+    let open = match window::running(&paths) {
+        Some(o) => o,
+        None if quit => vec![],
+        None => return false,
+    };
+    let mut changed = false;
+    if let Some(a) = active {
+        let now = list.iter().find(|p| p.path == a.profile.path).filter(|_| !quit && open.contains(&a.profile.path));
+        match now {
+            Some(p) if p.values != a.profile.values => {
+                // Se edito el perfil jugando: se cambia sin perder los ajustes de antes.
+                let (next, errors) = profiles::apply(gpu, p, a.before.clone());
+                if !errors.is_empty() {
+                    tell(format!("{}: {}", p.name(), errors.join("; ")));
+                }
+                if let Err(e) = profiles::save_active(dir, Some(&next)) {
+                    tell(format!("No se pudo guardar la copia de tus ajustes: {e}"));
+                }
+                *active = Some(next);
+                changed = true;
+            }
+            Some(_) => {}
+            None => {
+                let errors = profiles::restore(gpu, a);
+                changed = true;
+                if errors.is_empty() {
+                    if let Err(e) = profiles::save_active(dir, None) {
+                        tell(format!("No se pudo borrar la copia de tus ajustes: {e}"));
+                    }
+                } else {
+                    tell(format!("No se pudo restaurar todo: {}", errors.join("; ")));
+                }
+                *active = None;
+            }
+        }
+    }
+    if active.is_none()
+        && !quit
+        && let Some(p) = list.iter().find(|p| open.contains(&p.path))
+    {
+        let before = profiles::values(&gpu.graphics_only());
+        // La copia va primero. Sin ella no se cambia nada, porque no se podria deshacer tras un corte.
+        let copy = profiles::Active { profile: p.clone(), before: before.clone(), applied: expected(&before, &p.values) };
+        match profiles::save_active(dir, Some(&copy)) {
+            Err(e) => tell(format!("No se aplicó el perfil de {}: no se pueden guardar tus ajustes ({e})", p.name())),
+            Ok(()) => {
+                let (next, errors) = profiles::apply(gpu, p, before);
+                if !errors.is_empty() {
+                    tell(format!("{}: {}", p.name(), errors.join("; ")));
+                }
+                let _ = profiles::save_active(dir, Some(&next));
+                *active = Some(next);
+                changed = true;
+            }
+        }
+    }
+    lock(state).playing = active.as_ref().map(|a| a.profile.path.clone());
+    changed
+}
+
+/// Lo que deberia quedar puesto, por si hay un corte justo mientras se aplica.
+fn expected(before: &profiles::Values, wanted: &profiles::Values) -> profiles::Values {
+    before.iter().map(|(k, v)| (k.clone(), *wanted.get(k).unwrap_or(v))).collect()
 }
 
 fn probe() {

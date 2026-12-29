@@ -1,5 +1,5 @@
 use crate::{
-    State,
+    State, profiles,
     gpu::{CSV_HEADER, Change, Feature, Level, Metrics, CUSTOM_COLOR, SHADER_CACHE},
     window,
 };
@@ -29,6 +29,8 @@ const COLUMN: f32 = 820.0;
 #[derive(PartialEq, Clone, Copy)]
 enum Page {
     Home,
+    Games,
+    Profile,
     Graphics,
     Metrics,
     Tuning,
@@ -48,6 +50,10 @@ pub struct Ui {
     back: Vec<Page>,
     forward: Vec<Page>,
     query: String,
+    /// Ruta del perfil que se esta editando.
+    editing: String,
+    /// Programas abiertos, leidos al desplegar la lista.
+    programs: Vec<String>,
     shown: [bool; 5],
     /// Hilo del driver, para despertarlo al pulsar un interruptor.
     worker: std::thread::Thread,
@@ -80,6 +86,7 @@ impl Ui {
         let image = egui::ColorImage::from_rgba_unmultiplied([size, size], &window::icon_rgba(size as u32));
         let logo = ctx.load_texture("logo", image, egui::TextureOptions::LINEAR);
         let page = match std::env::args().nth(1).as_deref() {
+            Some("--juegos") => Games,
             Some("--graficos") => Graphics,
             Some("--rendimiento") => Metrics,
             Some("--ajuste") => Tuning,
@@ -89,7 +96,7 @@ impl Ui {
             _ => Home,
         };
         let tray = window::tray(ctx.clone());
-        Self { state, page, back: vec![], forward: vec![], query: String::new(), shown: [true; 5], worker, bench: Bench::new(), tray, logo }
+        Self { state, page, back: vec![], forward: vec![], query: String::new(), editing: String::new(), programs: vec![], shown: [true; 5], worker, bench: Bench::new(), tray, logo }
     }
 
     fn go(&mut self, page: Page) {
@@ -162,7 +169,7 @@ impl Ui {
         let page = self.page;
         for (to, label, active) in [
             (Home, "Inicio", page == Home),
-            (Graphics, "Juegos", page == Graphics),
+            (Games, "Juegos", matches!(page, Games | Profile | Graphics)),
             (Metrics, "Rendimiento", matches!(page, Metrics | Tuning)),
             (Smart, "Tecnologías", page == Smart),
         ] {
@@ -198,7 +205,7 @@ impl Ui {
             }
         }
         let sub: &[(Page, &str)] = match self.page {
-            Graphics => &[(Graphics, "Gráficos")],
+            Games | Profile | Graphics => &[(Games, "Juegos"), (Graphics, "Gráficos")],
             Metrics | Tuning => &[(Metrics, "Métricas"), (Tuning, "Ajuste")],
             System | Display => &[(System, "Sistema"), (Display, "Pantalla")],
             _ => &[],
@@ -209,7 +216,7 @@ impl Ui {
             ui.painter().hline(r.x_range(), r.top(), Stroke::new(2.0, Color32::from_gray(20)));
             let mut x = r.left();
             for (to, label) in sub {
-                if tab(ui, &mut x, r, label, 17.0, self.page == *to) {
+                if tab(ui, &mut x, r, label, 17.0, self.page == *to || self.page == Profile && *to == Games) {
                     self.go(*to);
                 }
             }
@@ -241,7 +248,9 @@ impl Bench {
                 let at = |q: f32| v[((v.len() - 1) as f32 * q) as usize];
                 println!("{name} (ms): mediana {:.2}, 99 % {:.2}, máximo {:.2}", at(0.5), at(0.99), at(1.0));
             }
-            std::process::exit(0);
+            // Sale por el camino normal, asi tambien se prueba el cierre.
+            window::QUIT.store(true, Ordering::Relaxed);
+            self.gaps.clear();
         }
         pages[self.gaps.len() / 60 % pages.len()]
     }
@@ -327,6 +336,17 @@ impl eframe::App for Ui {
                 metrics_page(ui, &mut s, &mut self.shown);
                 return;
             }
+            if matches!(self.page, Games | Profile) {
+                let page = self.page;
+                let next = egui::ScrollArea::vertical().id_salt(page as u8).auto_shrink(false).show(ui, |ui| match page {
+                    Games => games(ui, &mut s, &mut self.editing, &mut self.programs),
+                    _ => profile_page(ui, &mut s, &self.editing),
+                });
+                if let Some(p) = next.inner {
+                    self.go(p);
+                }
+                return;
+            }
             egui::ScrollArea::vertical().id_salt(self.page as u8).auto_shrink(false).show(ui, |ui| match self.page {
                 Home => home(ui, &s),
                 System => system(ui, &s),
@@ -337,7 +357,7 @@ impl eframe::App for Ui {
                 _ => search(ui, &mut s, &self.query),
             });
         });
-        if !s.requests.is_empty() {
+        if !s.requests.is_empty() || s.save_profiles {
             self.worker.unpark();
         }
         drop(s);
@@ -395,7 +415,7 @@ fn tab(ui: &mut egui::Ui, x: &mut f32, bar: Rect, label: &str, size: f32, active
     let w = ui.painter().layout_no_wrap(label.into(), font.clone(), TEXT).size().x;
     let r = Rect::from_min_size(Pos2::new(*x, bar.top()), vec2(w + 32.0, bar.height()));
     *x = r.right();
-    let resp = ui.interact(r, ui.scope_id().with(("tab", label)), Sense::click());
+    let resp = ui.interact(r, ui.scope_id().with(("tab", bar.top() as i32, label)), Sense::click());
     resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, active, label));
     if resp.hovered() || resp.has_focus() {
         ui.painter().rect_filled(r, 0.0, HOVER);
@@ -715,16 +735,15 @@ fn blocks(ui: &mut egui::Ui, s: &mut State, group: &str, names: &[&[&str]]) {
                     ui.add_space(2.0);
                 }
                 // Como en Adrenalin, los niveles aparecen al activar la funcion.
-                let open = f.supported && if f.enabled.is_some() { f.enabled == Some(true) && f.writable() } else { true };
                 let skip = f.main_choice().is_some() as usize;
-                let levels: &[Level] = if open { &f.levels[skip..] } else { &[] };
+                let levels: Vec<usize> = (skip..f.levels.len()).filter(|k| f.supported && f.shows(*k)).collect();
                 let last = i + 1 == list.len();
                 let mut change = feature_row(ui, f, i == 0, last && levels.is_empty());
-                for (k, l) in levels.iter().enumerate() {
+                for k in &levels {
                     ui.add_space(2.0);
                     let id = ui.scope_id().with(("level", &f.group, f.name, k));
-                    if let Some(v) = level_row(ui, l, id, last && k + 1 == levels.len()) {
-                        change = Some(Change::Level(k + skip, v));
+                    if let Some(v) = level_row(ui, &f.levels[*k], id, last && Some(k) == levels.last()) {
+                        change = Some(Change::Level(*k, v));
                     }
                 }
                 if let Some(change) = change {
@@ -771,8 +790,155 @@ fn pair(ui: &mut egui::Ui, s: &mut State, mut add: impl FnMut(&mut egui::Ui, &mu
     });
 }
 
+/// Boton con borde. Relleno en rojo si es la accion principal.
+fn button(ui: &egui::Ui, r: Rect, id: impl std::hash::Hash + std::fmt::Debug, label: &str, main: bool) -> egui::Response {
+    let resp = ui.interact(r, ui.scope_id().with(id), Sense::click()).on_hover_cursor(CursorIcon::PointingHand);
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, label));
+    let active = resp.hovered() || resp.has_focus();
+    if main {
+        ui.painter().rect_filled(r, 3.0, if active { Color32::from_rgb(240, 20, 68) } else { RED });
+    } else {
+        ui.painter().rect_stroke(r, 3.0, Stroke::new(2.0, if active { DIM } else { LINE }), StrokeKind::Inside);
+    }
+    ui.painter().text(r.center(), Align2::CENTER_CENTER, label, regular(14.0), TEXT);
+    resp
+}
+
+/// Lista de juegos con perfil.
+fn games(ui: &mut egui::Ui, s: &mut State, editing: &mut String, programs: &mut Vec<String>) -> Option<Page> {
+    let mut next = None;
+    heading(ui, "Perfiles por juego");
+    let text = "Al abrir el juego, Brasa pone sus ajustes. Al cerrarlo, devuelve los tuyos.";
+    put(ui.painter(), ui.cursor().min, text, 14.0, DIM, false);
+    ui.add_space(36.0);
+    let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 40.0), Sense::hover());
+    let ready = s.dir.is_some() && !s.features.is_empty();
+    let mut added = None;
+    if ready {
+        let b = Rect::from_min_size(r.min, vec2(230.0, 40.0));
+        let resp = button(ui, b, "open", "Agregar programa abierto", true);
+        if resp.clicked() {
+            *programs = window::open_programs();
+        }
+        let frame = egui::Frame::new().fill(TITLE).stroke(Stroke::new(1.0, LINE)).corner_radius(3);
+        egui::Popup::menu(&resp).frame(frame).show(|ui| {
+            ui.spacing_mut().item_spacing = Vec2::ZERO;
+            egui::ScrollArea::vertical().max_height(380.0).show(ui, |ui| {
+                if programs.is_empty() {
+                    let (o, _) = ui.allocate_exact_size(vec2(420.0, 38.0), Sense::hover());
+                    put(ui.painter(), o.min + vec2(16.0, 10.0), "No hay programas abiertos", 14.0, DIM, false);
+                }
+                for p in programs.iter() {
+                    let (o, resp) = ui.allocate_exact_size(vec2(420.0, 52.0), Sense::click());
+                    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, profiles::name(p)));
+                    if resp.hovered() || resp.has_focus() {
+                        ui.painter().rect_filled(o, 0.0, LINE);
+                    }
+                    clipped(ui, o.min + vec2(16.0, 7.0), 388.0, profiles::name(p), 14.0, TEXT);
+                    clipped(ui, o.min + vec2(16.0, 28.0), 388.0, p, 12.0, DIM);
+                    if resp.clicked() {
+                        added = Some(p.clone());
+                    }
+                }
+            });
+        });
+        let b = Rect::from_min_size(r.min + vec2(246.0, 0.0), vec2(160.0, 40.0));
+        if button(ui, b, "browse", "Buscar archivo…", false).clicked() {
+            // El dialogo de Windows bloquea: va en su hilo y deja el resultado para el siguiente fotograma.
+            let ctx = ui.ctx().clone();
+            std::thread::spawn(move || {
+                if let Some(p) = window::pick_program() {
+                    ctx.data_mut(|d| d.insert_temp(egui::Id::unique("picked"), p));
+                    ctx.request_repaint();
+                }
+            });
+        }
+    } else {
+        put(ui.painter(), r.min, "Esperando al driver…", 14.0, DIM, false);
+    }
+    added = added.or_else(|| ui.data_mut(|d| d.remove_temp::<String>(egui::Id::unique("picked"))));
+    if let Some(path) = added.filter(|_| ready) {
+        match s.profiles.iter().find(|p| p.path.eq_ignore_ascii_case(&path)) {
+            Some(p) => *editing = p.path.clone(),
+            None => {
+                *editing = path.clone();
+                s.profiles.push(profiles::Profile { path, values: profiles::values(&s.features) });
+                s.save_profiles = true;
+            }
+        }
+        next = Some(Profile);
+    }
+    ui.add_space(GAP);
+    if s.profiles.is_empty() {
+        put(ui.painter(), ui.cursor().min, "Todavía no tienes ningún perfil.", 14.0, DIM, false);
+    }
+    let mut gone = None;
+    for p in &s.profiles {
+        let r = {
+            let (r, _) = ui.allocate_exact_size(vec2(ui.available_width().min(COLUMN * 1.4), 72.0), Sense::hover());
+            ui.painter().rect_filled(r, 3.0, CARD);
+            r
+        };
+        let playing = s.playing.as_ref() == Some(&p.path);
+        if playing {
+            ui.painter().rect_filled(Rect::from_min_size(r.min, vec2(4.0, r.height())), 0.0, RED);
+        }
+        let room = r.width() - 440.0;
+        clipped(ui, r.min + vec2(20.0, 14.0), room, p.name(), 16.0, TEXT);
+        clipped(ui, r.min + vec2(20.0, 42.0), room, &p.path, 12.0, DIM);
+        let at = Pos2::new(r.right() - 400.0, r.center().y);
+        let (state, color) = if playing { ("En uso", TEXT) } else { ("En espera", DIM) };
+        ui.painter().text(at, Align2::LEFT_CENTER, state, regular(14.0), color);
+        let edit = Rect::from_min_size(Pos2::new(r.right() - 300.0, r.center().y - 18.0), vec2(110.0, 36.0));
+        if button(ui, edit, ("edit", &p.path), "Editar", false).clicked() {
+            *editing = p.path.clone();
+            next = Some(Profile);
+        }
+        let area = Rect::from_min_max(Pos2::new(edit.right() + 4.0, r.top()), r.max);
+        if confirm_button(ui, area, ui.scope_id().with(("remove", &p.path)), "Quitar", "Pulsa otra vez") {
+            gone = Some(p.path.clone());
+        }
+        ui.add_space(8.0);
+    }
+    if let Some(path) = gone {
+        s.profiles.retain(|p| p.path != path);
+        s.save_profiles = true;
+    }
+    next
+}
+
+/// Los mismos controles que en Gráficos, pero guardan en el perfil en vez de cambiar el driver.
+fn profile_page(ui: &mut egui::Ui, s: &mut State, path: &str) -> Option<Page> {
+    let Some(i) = s.profiles.iter().position(|p| p.path == path) else { return Some(Games) };
+    heading(ui, &format!("Perfil de {}", s.profiles[i].name()));
+    let playing = s.playing.as_deref() == Some(path);
+    let text = if playing { "En uso: los cambios se aplican al momento." } else { "Se aplicará al abrir el juego. Aquí no cambias tus ajustes generales." };
+    put(ui.painter(), ui.cursor().min, text, 14.0, DIM, false);
+    ui.add_space(24.0);
+    let mut own = State { features: profiles::overlay(&s.features, &s.profiles[i].values), ..Default::default() };
+    graphics_rows(ui, &mut own);
+    if !own.requests.is_empty() {
+        for (_, name, change) in &own.requests {
+            if *change == Change::On(true) {
+                profiles::drop_rivals(&mut own.features, name);
+            }
+        }
+        s.profiles[i].values.extend(profiles::values(&own.features));
+        s.save_profiles = true;
+    }
+    None
+}
+
 fn graphics(ui: &mut egui::Ui, s: &mut State) {
     gpu_label(ui, s);
+    if let Some(p) = &s.playing {
+        let text = format!("Perfil de {} en uso. Lo que cambies aquí se queda; el resto vuelve al cerrar el juego.", profiles::name(p));
+        put(ui.painter(), ui.cursor().min + vec2(0.0, 4.0), &text, 14.0, YELLOW, false);
+        ui.add_space(28.0);
+    }
+    graphics_rows(ui, s);
+}
+fn graphics_rows(ui: &mut egui::Ui, s: &mut State) {
     pair(ui, s, |ui, s, i| {
         if i == 0 {
             heading(ui, "Opciones de gráficos");
@@ -1182,7 +1348,7 @@ mod tests {
         let button = |pressed| Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Default::default() };
         for events in [vec![], vec![Event::PointerMoved(pos)], vec![button(true)], vec![button(false)], vec![]] {
             let input = RawInput { screen_rect: Some(screen), events, ..Default::default() };
-            let _ = ctx.run_ui(input, |ui| blocks(ui, &mut crate::lock(state), "Gráficos", &[&[name]]));
+            draw(&ctx, input, |ui| blocks(ui, &mut crate::lock(state), "Gráficos", &[&[name]]));
         }
     }
     fn context() -> egui::Context {
@@ -1225,7 +1391,7 @@ mod tests {
         let ctx = context();
         let frame = |events| {
             let input = RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(COLUMN, 200.0))), events, ..Default::default() };
-            let _ = ctx.run_ui(input, |ui| blocks(ui, &mut crate::lock(&state), "Gráficos", &[&["Boost"]]));
+            draw(&ctx, input, |ui| blocks(ui, &mut crate::lock(&state), "Gráficos", &[&["Boost"]]));
             crate::lock(&state).requests.len()
         };
         let at = |x| Pos2::new(x, 86.0);
@@ -1266,7 +1432,7 @@ mod tests {
             for events in [vec![Event::PointerMoved(pos)], vec![button(true)], vec![button(false)], vec![]] {
                 let screen = Rect::from_min_size(Pos2::ZERO, vec2(COLUMN, 200.0));
                 let input = RawInput { screen_rect: Some(screen), events, ..Default::default() };
-                let _ = ctx.run_ui(input, |ui| blocks(ui, &mut crate::lock(&state), "Gráficos", &[&[SHADER_CACHE]]));
+                draw(&ctx, input, |ui| blocks(ui, &mut crate::lock(&state), "Gráficos", &[&[SHADER_CACHE]]));
             }
             crate::lock(&state).requests.len()
         };
@@ -1287,11 +1453,11 @@ mod tests {
         let frame = |events| {
             let screen = Rect::from_min_size(Pos2::ZERO, vec2(COLUMN, 400.0));
             let input = RawInput { screen_rect: Some(screen), events, ..Default::default() };
-            ctx.run_ui(input, |ui| blocks(ui, &mut crate::lock(&state), "Gráficos", &[&[name]]))
+            draw(&ctx, input, |ui| blocks(ui, &mut crate::lock(&state), "Gráficos", &[&[name]]))
         };
         let click = |text: &str| {
             frame(vec![]);
-            let found = frame(vec![]).shapes.into_iter().find_map(|s| match s.shape {
+            let found = frame(vec![]).into_iter().find_map(|s| match s.shape {
                 Shape::Text(t) if t.galley.text() == text => Some(t.visual_bounding_rect().center()),
                 _ => None,
             });
@@ -1305,6 +1471,118 @@ mod tests {
         assert!(crate::lock(&state).requests.is_empty());
         click("Dos");
         assert_eq!(crate::lock(&state).requests.iter().map(|r| r.2).collect::<Vec<_>>(), [Change::Level(0, 1)]);
+    }
+
+    /// Con un programa de Windows haciendo de juego: aplica, respeta un cambio a mano y restaura.
+    #[test]
+    #[ignore]
+    fn profile_follows_the_game() {
+        let dir = std::env::temp_dir().join(format!("brasa-juego-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let exe = dir.join("juego de prueba.exe");
+        std::fs::copy("C:\\Windows\\System32\\PING.EXE", &exe).unwrap();
+        let play = || std::process::Command::new(&exe).args(["-n", "60", "127.0.0.1"]).stdout(std::process::Stdio::null()).spawn().unwrap();
+        let before = profiles::values(&crate::gpu::Gpu::open().unwrap().features());
+        let key = |f: &str, l: &str| (f.to_owned(), l.to_owned());
+        let mut wanted = before.clone();
+        wanted.insert(key("Enhanced Sync", ""), 1 - before[&key("Enhanced Sync", "")]);
+        for (f, l, v) in [("Anti-Lag", "", 0), ("Chill", "", 1), ("Chill", "FPS mínimos", 90), ("Chill", "FPS máximos", 140), ("Antialiasing", "Modo", 2), ("Antialiasing", "Nivel", 8)] {
+            wanted.insert(key(f, l), v);
+        }
+        let profile = profiles::Profile { path: exe.to_string_lossy().into(), values: wanted.clone() };
+        let state = Arc::new(Mutex::new(State { dir: Some(dir.clone()), profiles: vec![profile], ..Default::default() }));
+        let start = || {
+            lock_quit(&state, false);
+            let (shared, ctx) = (state.clone(), context());
+            std::thread::spawn(move || crate::sample(&shared, &ctx))
+        };
+        let wait = || std::thread::sleep(Duration::from_millis(2500));
+        let now = || profiles::values(&crate::lock(&state).features);
+        let diff = |a: &profiles::Values, b: &profiles::Values| a.iter().filter(|(k, v)| b.get(*k) != Some(*v)).map(|(k, v)| format!("{k:?} {v}")).collect::<Vec<_>>();
+        let mut seen = vec![];
+
+        let worker = start();
+        let mut game = play();
+        wait();
+        seen.push(("aplicado", diff(&wanted, &now())));
+        seen.push(("copia en disco", if profiles::load_active(&dir).is_some() { vec![] } else { vec!["falta".into()] }));
+        game.kill().unwrap();
+        game.wait().unwrap();
+        wait();
+        seen.push(("restaurado al cerrar", diff(&before, &now())));
+
+        // Salir de Brasa con el juego abierto tambien restaura.
+        let mut game = play();
+        wait();
+        seen.push(("aplicado otra vez", diff(&wanted, &now())));
+        lock_quit(&state, true);
+        let clock = std::time::Instant::now();
+        worker.join().unwrap();
+        println!("salir con el juego abierto: {:?}", clock.elapsed());
+        let after = profiles::values(&crate::gpu::Gpu::open().unwrap().features());
+        seen.push(("restaurado al salir", diff(&before, &after)));
+
+        // Cierre a la fuerza: queda la copia, el juego ya no esta y Brasa arranca de nuevo.
+        {
+            let gpu = crate::gpu::Gpu::open().unwrap();
+            let p = crate::lock(&state).profiles[0].clone();
+            let (active, _) = profiles::apply(&gpu, &p, before.clone());
+            profiles::save_active(&dir, Some(&active)).unwrap();
+        }
+        game.kill().unwrap();
+        game.wait().unwrap();
+        let worker = start();
+        wait();
+        seen.push(("restaurado tras un corte", diff(&before, &now())));
+        lock_quit(&state, true);
+        worker.join().unwrap();
+        let left = profiles::load_active(&dir).is_some();
+        std::fs::remove_dir_all(&dir).unwrap();
+        println!("{seen:#?}\naviso: {:?}", crate::lock(&state).notice);
+        assert!(!left && seen.iter().all(|s| s.1.is_empty()));
+    }
+    /// Editar un perfil no toca el driver, y encender Chill apaga Anti-Lag.
+    #[test]
+    fn editing_a_profile_leaves_the_driver_alone() {
+        let f = |name, on| Feature { group: "Gráficos".into(), name, supported: true, enabled: Some(on), detail: String::new(), levels: vec![] };
+        let features = vec![f("Anti-Lag", true), f("Chill", false)];
+        let profile = profiles::Profile { path: "C:\\juego.exe".into(), values: profiles::values(&features) };
+        let mut state = State { features, profiles: vec![profile], ..Default::default() };
+        let ctx = context();
+        let mut frame = |events| {
+            let input = RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1400.0, 1200.0))), events, ..Default::default() };
+            draw(&ctx, input, |ui| assert!(profile_page(ui, &mut state, "C:\\juego.exe").is_none()))
+        };
+        frame(vec![]);
+        // El boton del interruptor de Chill es el circulo a la altura de su nombre.
+        let shapes: Vec<Shape> = frame(vec![]).into_iter().map(|s| s.shape).collect();
+        let row = shapes.iter().find_map(|s| match s {
+            Shape::Text(t) if t.galley.text() == "Chill" => Some(t.visual_bounding_rect().center().y),
+            _ => None,
+        });
+        let row = row.expect("no se ve Chill");
+        let knob = shapes.iter().find_map(|s| match s {
+            Shape::Circle(c) if c.radius == 8.0 && c.fill == Color32::WHITE && (c.center.y - row).abs() < 28.0 => Some(c.center),
+            _ => None,
+        });
+        let pos = knob.expect("no se ve el interruptor");
+        let button = |pressed| Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Default::default() };
+        for events in [vec![Event::PointerMoved(pos)], vec![button(true)], vec![button(false)]] {
+            frame(events);
+        }
+        assert!(state.requests.is_empty() && state.save_profiles);
+        assert_eq!(state.features[1].enabled, Some(false));
+        assert_eq!(state.profiles[0].values.values().copied().collect::<Vec<_>>(), [0, 1]);
+    }
+
+    /// Dibuja un fotograma. Las texturas no se usan y egui exige descartarlas a proposito.
+    fn draw(ctx: &egui::Context, input: RawInput, f: impl FnMut(&mut egui::Ui)) -> Vec<egui::epaint::ClippedShape> {
+        let mut out = ctx.run_ui(input, f);
+        out.textures_delta.clear();
+        out.shapes
+    }
+    fn lock_quit(state: &Mutex<State>, quit: bool) {
+        crate::lock(state).quit = quit;
     }
 
     /// Cambia Enhanced Sync de verdad y lo deja como estaba.

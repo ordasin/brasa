@@ -2,7 +2,7 @@
 
 **Un panel ligero para tarjetas gráficas AMD Radeon en Windows, hecho en Rust.**
 
-> **Versión experimental (0.3.0).** Solo se ha probado en una Radeon RX 6600 con
+> **Versión experimental (0.4.0).** Solo se ha probado en una Radeon RX 6600 con
 > Windows 11. Todavía no hace todo lo que hace AMD Software: Adrenalin.
 
 ![Página de gráficos de Brasa](docs/graficos.png)
@@ -91,8 +91,27 @@ Los límites de cada nivel los marca el driver, así que dependen de tu gráfica
 | Color personalizado | Temperatura, brillo, tono, contraste y saturación, con botón para restablecer |
 | Caché de sombreadores | Botón para borrarla si un juego va a tirones; pide confirmación |
 
-Son ajustes generales, para todos los juegos. Si tu gráfica o tu monitor no
-admiten una función, Brasa lo indica y no muestra el interruptor.
+Si tu gráfica o tu monitor no admiten una función, Brasa lo indica y no muestra
+el interruptor.
+
+### Un perfil para cada juego
+
+En **Juegos** puedes agregar un programa que tengas abierto o buscar su archivo, y
+elegir qué ajustes gráficos quieres solo para él. Los de pantalla son siempre
+generales.
+
+- Al abrir el juego, Brasa pone los ajustes de su perfil.
+- Al cerrarlo, o al salir de Brasa, devuelve los que tenías.
+- Lo que cambies a mano mientras juegas se queda como lo dejaste.
+- Si el equipo se apaga de golpe, tus ajustes vuelven la próxima vez que abras Brasa.
+
+Brasa tiene que estar abierta, aunque sea junto al reloj. Para saber si un juego
+está en marcha solo mira la lista de programas de Windows: no lee ni modifica el
+juego. Algunos juegos solo leen estos ajustes al arrancar; si no notas el cambio,
+reinicia el juego con Brasa abierta. Si hay dos juegos con perfil abiertos, manda
+el primero que se abrió.
+
+Los perfiles se guardan en tu equipo, en `%APPDATA%\Brasa\perfiles.txt`.
 
 ### Consultar la configuración
 
@@ -102,7 +121,7 @@ voltaje, potencia y ventilador, y los datos de tu equipo. Hay un buscador para e
 ### Dejarlo en segundo plano
 
 Al cerrar la ventana, Brasa se queda junto al reloj y deja de consultar la
-gráfica, salvo que haya un registro en marcha. Para cerrarlo del todo, haz clic
+gráfica, salvo que haya un registro en marcha o se abra un juego con perfil. Para cerrarlo del todo, haz clic
 derecho en la llama y elige **Salir**.
 
 ## Por qué es nativa
@@ -141,12 +160,11 @@ Para repetir la última, define `BRASA_BENCH=1` y abre `brasa.exe` desde una con
 
 ## Qué falta
 
-1. Perfiles distintos para cada juego.
-2. Cambiar ventilador, potencia, frecuencia y voltaje, con vuelta a fábrica.
-3. Crear resoluciones personalizadas.
-4. Grabar la pantalla y mostrar datos encima del juego.
+1. Cambiar ventilador, potencia, frecuencia y voltaje, con vuelta a fábrica.
+2. Crear resoluciones personalizadas.
+3. Grabar la pantalla y mostrar datos encima del juego.
 
-Sin probar todavía: los FPS dentro de un juego, los interruptores de pantalla,
+Sin probar todavía: los FPS y los perfiles dentro de un juego real, los interruptores de pantalla,
 cambiar la profundidad o el formato de color, borrar la caché de sombreadores,
 equipos con varios monitores o varias gráficas y un reinicio del driver con
 Brasa abierta.

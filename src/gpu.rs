@@ -97,6 +97,9 @@ fn done(r: i32) -> Result<(), String> {
     if r == 0 || r == 1 { Ok(()) } else { Err(format!("El driver rechazó el cambio (error {r})")) }
 }
 impl Level {
+    pub fn accepts(&self, v: i32) -> bool {
+        if self.options.is_empty() { (self.min..=self.max).contains(&v) } else { self.options.iter().any(|o| o.0 == v) }
+    }
     /// El valor permitido mas cercano.
     pub fn snap(&self, v: i32) -> i32 {
         let step = self.step.max(1);
@@ -141,6 +144,16 @@ impl Feature {
                     }
                 }
             }
+        }
+    }
+    /// Un nivel solo cuenta con la funcion encendida o en el modo que lo usa.
+    pub fn shows(&self, i: usize) -> bool {
+        let mode = self.levels.first().map(|l| l.value);
+        match (self.enabled, self.name) {
+            (Some(on), _) => on && self.writable(),
+            (_, "Antialiasing") => i == 0 || mode == Some(AA_MODE_OVERRIDE_APP_SETTINGS) || i == 1 && mode == Some(AA_MODE_ENHANCE_APP_SETTINGS),
+            (_, "Teselación") => i == 0 || mode == Some(T_MODE_OVERRIDE_APP_SETTINGS),
+            _ => self.supported,
         }
     }
     /// Tiene un interruptor que se puede cambiar.
@@ -419,8 +432,7 @@ impl Gpu {
                 self.displays(&mut now);
                 let f = now.iter().find(|f| f.group == group && f.name == name && f.supported);
                 let l = f.and_then(|f| f.levels.get(i)).ok_or(missing)?;
-                let valid = if l.options.is_empty() { (l.min..=l.max).contains(&v) } else { l.options.iter().any(|o| o.0 == v) };
-                if !valid {
+                if !l.accepts(v) {
                     return Err("Esta pantalla no admite ese valor".into());
                 }
                 macro_rules! level {
@@ -471,6 +483,12 @@ impl Gpu {
         self.video(&mut out);
         self.displays(&mut out);
         self.tuning(&mut out);
+        out
+    }
+
+    pub fn graphics_only(&self) -> Vec<Feature> {
+        let mut out = Vec::new();
+        self.graphics(&mut out);
         out
     }
 
@@ -548,25 +566,19 @@ impl Gpu {
                 "Sincronización vertical" => com!(s, GetWaitForVerticalRefresh, g)
                     .map_or(vec![], |x| vec![choice("Modo", get!(x, GetMode), VSYNC.to_vec())]),
                 "Antialiasing" => com!(s, GetAntiAliasing, g).map_or(vec![], |x| {
-                    let mode = get!(x, GetMode);
-                    let mut v = vec![choice("Modo", mode, AA_MODES.to_vec())];
-                    if mode != Some(AA_MODE_USE_APP_SETTINGS) {
-                        v.push(choice("Nivel", get!(x, GetLevel), AA_LEVELS.to_vec()));
-                    }
-                    if mode == Some(AA_MODE_OVERRIDE_APP_SETTINGS) {
-                        v.push(choice("Método", get!(x, GetMethod), AA_METHODS.to_vec()));
-                    }
-                    v
+                    vec![
+                        choice("Modo", get!(x, GetMode), AA_MODES.to_vec()),
+                        choice("Nivel", get!(x, GetLevel), AA_LEVELS.to_vec()),
+                        choice("Método", get!(x, GetMethod), AA_METHODS.to_vec()),
+                    ]
                 }),
                 "Filtrado anisótropo" => com!(s, GetAnisotropicFiltering, g)
                     .map_or(vec![], |x| vec![choice("Nivel", get!(x, GetLevel), AF_LEVELS.to_vec())]),
                 "Teselación" => com!(s, GetTessellation, g).map_or(vec![], |x| {
-                    let mode = get!(x, GetMode);
-                    let mut v = vec![choice("Modo", mode, T_MODES.to_vec())];
-                    if mode == Some(T_MODE_OVERRIDE_APP_SETTINGS) {
-                        v.push(choice("Nivel máximo", get!(x, GetLevel), T_LEVELS.to_vec()));
-                    }
-                    v
+                    vec![
+                        choice("Modo", get!(x, GetMode), T_MODES.to_vec()),
+                        choice("Nivel máximo", get!(x, GetLevel), T_LEVELS.to_vec()),
+                    ]
                 }),
                 _ => vec![],
             }
