@@ -1,4 +1,4 @@
-//! Lectura de la grafica: identidad, inventario de funciones y metricas. No cambia nada.
+//! La grafica: identidad, metricas y funciones, con sus interruptores y niveles.
 use crate::adlx::{Adlx, Com, com, get, range, sys::*, text};
 
 #[derive(Clone, Default)]
@@ -13,6 +13,32 @@ pub struct Info {
     pub ram_mb: u32,
 }
 
+/// Un valor ajustable dentro de una funcion, con los limites que da el driver.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Level {
+    pub label: &'static str,
+    pub unit: &'static str,
+    pub value: i32,
+    pub min: i32,
+    pub max: i32,
+    pub step: i32,
+}
+impl Level {
+    /// El valor permitido mas cercano.
+    pub fn snap(&self, v: i32) -> i32 {
+        let step = self.step.max(1);
+        let near = self.min + (v.clamp(self.min, self.max) - self.min + step / 2) / step * step;
+        if near > self.max { near - step } else { near }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Change {
+    On(bool),
+    /// Posicion del nivel dentro de la funcion y valor nuevo.
+    Level(usize, i32),
+}
+
 /// Una funcion de Adrenalin tal y como la ve el driver en este equipo.
 #[derive(Clone)]
 pub struct Feature {
@@ -22,9 +48,24 @@ pub struct Feature {
     /// `None` cuando la funcion no es un interruptor.
     pub enabled: Option<bool>,
     pub detail: String,
+    pub levels: Vec<Level>,
 }
 
 impl Feature {
+    /// Anticipa en pantalla un cambio que se acaba de pedir.
+    pub fn apply(&mut self, change: Change) {
+        match change {
+            Change::On(on) => self.enabled = Some(on),
+            Change::Level(i, v) => {
+                for (k, l) in self.levels.iter_mut().enumerate() {
+                    // En Chill el minimo y el maximo se empujan para no cruzarse.
+                    if k == i || (k > i && l.value < v) || (k < i && l.value > v) {
+                        l.value = v;
+                    }
+                }
+            }
+        }
+    }
     pub fn writable(&self) -> bool {
         let graphics = self.group == "Gráficos" && self.name != "FSR forzado por el driver";
         let display = self.group.starts_with("Pantalla") && !matches!(self.name, "HDCP" | "Vari-Bright");
@@ -144,8 +185,12 @@ impl Gpu {
         m
     }
 
-    /// Enciende o apaga una funcion de grafica o de pantalla. Es la unica escritura que hace la aplicacion.
-    pub fn set(&self, group: &str, name: &str, on: bool) -> Result<(), String> {
+    /// Unica via de escritura: enciende, apaga o cambia el nivel de una funcion.
+    pub fn set(&self, group: &str, name: &str, change: Change) -> Result<(), String> {
+        let on = match change {
+            Change::On(on) => on,
+            Change::Level(i, v) => return self.set_level(name, i, v),
+        };
         if group.starts_with("Pantalla") {
             return self.set_display(group, name, on);
         }
@@ -178,6 +223,47 @@ impl Gpu {
             _ => return Err(format!("«{name}» no se puede cambiar todavía")),
         };
         // 1 significa que ya estaba en ese estado.
+        if r == 0 || r == 1 { Ok(()) } else { Err(format!("El driver rechazó el cambio (error {r})")) }
+    }
+
+    fn set_level(&self, name: &str, i: usize, v: i32) -> Result<(), String> {
+        let s = com!(self.adlx, Get3DSettingsServices).ok_or("El driver no ofrece ajustes gráficos")?;
+        let g = self.gpu.raw();
+        let missing = "El driver no ofrece esta función";
+        macro_rules! put {
+            ($x:expr, $range:ident, $set:ident) => {{
+                let x = $x.ok_or(missing)?;
+                let r = range!(x, $range).ok_or("El driver no indica los límites")?;
+                if !(r.minValue..=r.maxValue).contains(&v) {
+                    return Err(format!("El valor debe estar entre {} y {}", r.minValue, r.maxValue));
+                }
+                let p = x.raw();
+                // SAFETY: `p` esta viva y la firma viene de las cabeceras oficiales.
+                unsafe { ((*(*p).vt).$set)(p, v) }
+            }};
+        }
+        let r = match (name, i) {
+            ("Chill", 0 | 1) => {
+                let x = com!(s, GetChill, g).ok_or(missing)?;
+                let other: i32 = if i == 0 { get!(x, GetMaxFPS) } else { get!(x, GetMinFPS) }.unwrap_or(v);
+                // Primero se aparta el otro extremo; el driver no admite un minimo mayor que el maximo.
+                let crossed = if i == 0 { v > other } else { v < other };
+                let low = || Ok::<_, String>(put!(Some(x.cast::<IADLX3DChill>().ok_or(missing)?), GetFPSRange, SetMinFPS));
+                let high = || Ok::<_, String>(put!(Some(x.cast::<IADLX3DChill>().ok_or(missing)?), GetFPSRange, SetMaxFPS));
+                if crossed {
+                    let r = if i == 0 { high()? } else { low()? };
+                    if r > 1 {
+                        return Err(format!("El driver rechazó el cambio (error {r})"));
+                    }
+                }
+                if i == 0 { low()? } else { high()? }
+            }
+            ("Boost", 0) => put!(com!(s, GetBoost, g), GetResolutionRange, SetResolution),
+            ("Nitidez de imagen (RIS)", 0) => put!(com!(s, GetImageSharpening, g), GetSharpnessRange, SetSharpness),
+            ("Super Resolution (RSR)", 0) => put!(com!(s, GetRadeonSuperResolution), GetSharpnessRange, SetSharpness),
+            ("Límite de FPS (FRTC)", 0) => put!(com!(s, GetFrameRateTargetControl, g), GetFPSRange, SetFPS),
+            _ => return Err(format!("«{name}» no tiene ese nivel")),
+        };
         if r == 0 || r == 1 { Ok(()) } else { Err(format!("El driver rechazó el cambio (error {r})")) }
     }
 
@@ -226,7 +312,7 @@ impl Gpu {
         let Some(s) = com!(self.adlx, Get3DSettingsServices) else { return };
         let g = self.gpu.raw();
         let mut add = |name, supported: Option<bool>, enabled: Option<bool>, detail: String| {
-            out.push(Feature { group: "Gráficos".into(), name, supported: supported == Some(true), enabled, detail })
+            out.push(Feature { group: "Gráficos".into(), name, supported: supported == Some(true), enabled, detail, levels: vec![] })
         };
         macro_rules! toggle {
             ($name:literal, $x:expr, |$v:ident| $d:expr) => {
@@ -290,13 +376,40 @@ impl Gpu {
             s3.as_ref().and_then(|s| com!(s, GetFidelityFXSuperResolution, g)),
             |_x| String::new()
         );
+        let level = |label, unit, value: Option<i32>, r: Option<ADLX_IntRange>| {
+            let (value, r) = (value?, r?);
+            // Un rango vacio no deja nada que elegir.
+            (r.maxValue > r.minValue).then_some(Level { label, unit, value, min: r.minValue, max: r.maxValue, step: r.step.max(1) })
+        };
+        for f in out.iter_mut().filter(|f| f.group == "Gráficos" && f.supported) {
+            f.levels = match f.name {
+                "Chill" => com!(s, GetChill, g).map_or(vec![], |x| {
+                    vec![
+                        level("FPS mínimos", "FPS", get!(x, GetMinFPS), range!(x, GetFPSRange)),
+                        level("FPS máximos", "FPS", get!(x, GetMaxFPS), range!(x, GetFPSRange)),
+                    ]
+                }),
+                "Boost" => com!(s, GetBoost, g)
+                    .map_or(vec![], |x| vec![level("Resolución mínima", "%", get!(x, GetResolution), range!(x, GetResolutionRange))]),
+                "Nitidez de imagen (RIS)" => com!(s, GetImageSharpening, g)
+                    .map_or(vec![], |x| vec![level("Intensidad", "%", get!(x, GetSharpness), range!(x, GetSharpnessRange))]),
+                "Super Resolution (RSR)" => com!(s, GetRadeonSuperResolution)
+                    .map_or(vec![], |x| vec![level("Nitidez", "%", get!(x, GetSharpness), range!(x, GetSharpnessRange))]),
+                "Límite de FPS (FRTC)" => com!(s, GetFrameRateTargetControl, g)
+                    .map_or(vec![], |x| vec![level("FPS máximos", "FPS", get!(x, GetFPS), range!(x, GetFPSRange))]),
+                _ => vec![],
+            }
+            .into_iter()
+            .flatten()
+            .collect();
+        }
     }
 
     fn video(&self, out: &mut Vec<Feature>) {
         let m = self.adlx.cast::<IADLXSystem2>().and_then(|s| com!(s, GetMultimediaServices));
         let g = self.gpu.raw();
         let mut add = |name, supported: Option<bool>, enabled| {
-            out.push(Feature { group: "Vídeo".into(), name, supported: supported == Some(true), enabled, detail: String::new() })
+            out.push(Feature { group: "Vídeo".into(), name, supported: supported == Some(true), enabled, detail: String::new(), levels: vec![] })
         };
         match m.as_ref().and_then(|m| com!(m, GetVideoUpscale, g)) {
             Some(x) => add("Escalado de vídeo", get!(x, IsSupported), get!(x, IsEnabled)),
@@ -319,7 +432,7 @@ impl Gpu {
             let r = d.raw();
             let group = display_group(i, &d);
             let mut add = |name, supported: Option<bool>, enabled, detail: String| {
-                out.push(Feature { group: group.clone(), name, supported: supported == Some(true), enabled, detail })
+                out.push(Feature { group: group.clone(), name, supported: supported == Some(true), enabled, detail, levels: vec![] })
             };
             macro_rules! toggle {
                 ($name:literal, $m:ident) => {
@@ -384,7 +497,7 @@ impl Gpu {
         let Some(s) = com!(self.adlx, GetGPUTuningServices) else { return };
         let g = self.gpu.raw();
         let mut add = |name, supported: Option<bool>, enabled, detail: String| {
-            out.push(Feature { group: "Ajuste de GPU".into(), name, supported: supported == Some(true), enabled, detail })
+            out.push(Feature { group: "Ajuste de GPU".into(), name, supported: supported == Some(true), enabled, detail, levels: vec![] })
         };
         let span = |label: &str, now: Option<i32>, r: Option<ADLX_IntRange>, unit: &str| match (now, r) {
             (Some(n), Some(r)) => format!("{label} {n}{unit} (de {} a {})", r.minValue, r.maxValue),
@@ -469,6 +582,61 @@ mod tests {
             assert!(!g.metrics().is_empty());
             assert_eq!(g.features().len(), n);
         }
+    }
+
+    #[test]
+    fn levels_stay_valid() {
+        let l = Level { label: "", unit: "", value: 10, min: 10, max: 95, step: 10 };
+        assert_eq!([-5, 14, 15, 94, 999].map(|v| l.snap(v)), [10, 10, 20, 90, 90]);
+        let two = vec![Level { value: 40, ..l.clone() }, Level { value: 60, ..l }];
+        let mut f = Feature { group: String::new(), name: "Chill", supported: true, enabled: Some(true), detail: String::new(), levels: two };
+        f.apply(Change::Level(0, 80));
+        assert_eq!([f.levels[0].value, f.levels[1].value], [80, 80]);
+        f.apply(Change::Level(1, 30));
+        assert_eq!([f.levels[0].value, f.levels[1].value], [30, 30]);
+    }
+
+    /// Cambia de verdad cada nivel y lo deja todo como estaba.
+    #[test]
+    #[ignore]
+    fn levels_reach_the_driver() {
+        let g = Gpu::open().unwrap();
+        let graphics = || -> Vec<Feature> { g.features().into_iter().filter(|f| f.group == "Gráficos").collect() };
+        let find = |name| graphics().into_iter().find(|f| f.name == name).unwrap();
+        let before = graphics();
+        let mut problems = vec![];
+        for f in before.iter().filter(|f| !f.levels.is_empty()) {
+            if let Err(e) = g.set(&f.group, f.name, Change::On(true)) {
+                problems.push(format!("{} on: {e}", f.name));
+            }
+            for (i, l) in f.levels.iter().enumerate() {
+                for want in [l.min, l.max, l.snap((l.min + l.max) / 2)] {
+                    let done = g.set(&f.group, f.name, Change::Level(i, want));
+                    let got = find(f.name).levels[i].value;
+                    println!("{} / {} [{}-{} paso {}]: pido {want}, leo {got}", f.name, l.label, l.min, l.max, l.step);
+                    if done.is_err() || got != want {
+                        problems.push(format!("{} {want}: {done:?}, leido {got}", f.name));
+                    }
+                }
+                if g.set(&f.group, f.name, Change::Level(i, l.max + 1)).is_ok() {
+                    problems.push(format!("{}: acepto un valor fuera de limites", f.name));
+                }
+            }
+            for (i, l) in f.levels.iter().enumerate().rev() {
+                let _ = g.set(&f.group, f.name, Change::Level(i, l.value));
+            }
+            let _ = g.set(&f.group, f.name, Change::On(f.enabled == Some(true)));
+        }
+        // Activar una funcion puede apagar otra incompatible.
+        for f in before.iter().filter(|f| f.writable()) {
+            let _ = g.set(&f.group, f.name, Change::On(f.enabled == Some(true)));
+        }
+        for (a, b) in before.iter().zip(graphics()) {
+            if (a.enabled, &a.levels) != (b.enabled, &b.levels) {
+                problems.push(format!("sin restaurar {}: {:?} {:?} -> {:?} {:?}", a.name, a.enabled, a.levels, b.enabled, b.levels));
+            }
+        }
+        assert!(problems.is_empty(), "{problems:#?}");
     }
 
     #[test]

@@ -2,7 +2,7 @@
 
 **Un panel ligero para tarjetas gráficas AMD Radeon en Windows, hecho en Rust.**
 
-> **Versión experimental (0.1.0).** Solo se ha probado en una Radeon RX 6600 con
+> **Versión experimental (0.2.0).** Solo se ha probado en una Radeon RX 6600 con
 > Windows 11. Todavía no hace todo lo que hace AMD Software: Adrenalin.
 
 ![Página de gráficos de Brasa](docs/graficos.png)
@@ -64,6 +64,19 @@ en un archivo CSV, que se abre con Excel, en `Documentos\Brasa`.
 | Superresolución virtual (VSR) | Dibuja por encima de la resolución del monitor |
 | Escalado por GPU y por enteros | Decide cómo se amplía la imagen |
 
+Al activar algunas aparece debajo su nivel. Puedes arrastrarlo, escribir el número
+o usar las flechas del teclado:
+
+| Función | Qué ajustas |
+| --- | --- |
+| Boost | Hasta qué resolución puede bajar |
+| Chill | FPS mínimos y máximos |
+| Nitidez de imagen (RIS) | Intensidad |
+| Super Resolution (RSR) | Nitidez |
+| Límite de FPS (FRTC) | FPS máximos |
+
+Los límites de cada nivel los marca el driver, así que dependen de tu gráfica.
+
 Son ajustes generales, para todos los juegos. Si tu gráfica o tu monitor no
 admiten una función, Brasa lo indica y no muestra el interruptor.
 
@@ -115,9 +128,9 @@ Para repetir la última, define `BRASA_BENCH=1` y abre `brasa.exe` desde una con
 
 ## Qué falta
 
-1. Cambiar niveles e intensidades, no solo encender y apagar.
-2. Perfiles distintos para cada juego.
-3. Cambiar ventilador, potencia, frecuencia y voltaje, con vuelta a fábrica.
+1. Perfiles distintos para cada juego.
+2. Cambiar ventilador, potencia, frecuencia y voltaje, con vuelta a fábrica.
+3. Elegir el modo de sincronización vertical, antialiasing, escalado y color.
 4. Grabar la pantalla y mostrar datos encima del juego.
 
 Sin probar todavía: los FPS dentro de un juego, los interruptores de pantalla,
@@ -141,13 +154,14 @@ Desde la consola también puedes usar:
 ```powershell
 brasa.exe --probe
 brasa.exe --set "Anti-Lag" on
+brasa.exe --set Chill 60,120
 ```
 
-El primero muestra todo lo que lee del driver; el segundo cambia una función.
+El primero muestra todo lo que lee del driver; los otros cambian una función o su nivel.
 
 Pruebas: `cargo test`. Las que necesitan una gráfica AMD se ejecutan con
-`cargo test --release -- --ignored --test-threads=1`; una de ellas activa Enhanced Sync un
-momento y lo deja como estaba.
+`cargo test --release -- --ignored --test-threads=1`; algunas cambian
+funciones y niveles un momento y los dejan como estaban, así que ejecútalas sin juegos abiertos.
 
 ## Cómo funciona por dentro
 

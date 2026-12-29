@@ -1,6 +1,6 @@
 use crate::{
     State,
-    gpu::{CSV_HEADER, Feature, Metrics},
+    gpu::{CSV_HEADER, Change, Feature, Level, Metrics},
     window,
 };
 use eframe::egui::{
@@ -537,6 +537,8 @@ fn feature_row(ui: &mut egui::Ui, f: &Feature, first: bool, last: bool) -> Optio
     let status = match (f.supported, f.enabled, f.detail.is_empty()) {
         (false, ..) => "No compatible".into(),
         (_, _, true) => f.status().to_string(),
+        // Los niveles ya se ven en sus propias filas.
+        (_, Some(true), _) if !f.levels.is_empty() => f.status().to_string(),
         (_, Some(_), _) => format!("{} · {}", f.status(), f.detail),
         _ => f.detail.clone(),
     };
@@ -555,6 +557,77 @@ fn feature_row(ui: &mut egui::Ui, f: &Feature, first: bool, last: bool) -> Optio
     resp.on_hover_cursor(CursorIcon::PointingHand).clicked().then_some(!on)
 }
 
+/// Fila con deslizador. Devuelve el valor al soltarlo, no durante el arrastre: asi el driver recibe un solo cambio.
+fn level_row(ui: &mut egui::Ui, l: &Level, id: egui::Id, last: bool) -> Option<i32> {
+    let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 56.0), Sense::hover());
+    let b = if last { 3 } else { 0 };
+    let split = r.left() + (r.width() / 2.0).round();
+    let left = Rect::from_min_max(r.min, Pos2::new(split - 1.0, r.bottom()));
+    let right = Rect::from_min_max(Pos2::new(split + 1.0, r.top()), r.max);
+    ui.painter().rect_filled(r, CornerRadius { nw: 0, ne: 0, sw: b, se: b }, Color32::from_gray(24));
+    ui.painter().rect_filled(left, CornerRadius { nw: 0, sw: b, ne: 0, se: 0 }, CELL);
+    ui.painter().rect_filled(right, CornerRadius { ne: 0, se: b, nw: 0, sw: 0 }, CARD);
+    ui.painter().text(left.left_center() + vec2(16.0, 0.0), Align2::LEFT_CENTER, l.label, regular(14.0), TEXT);
+
+    let track = Rect::from_min_max(Pos2::new(right.left() + 112.0, r.center().y - 2.0), Pos2::new(r.right() - 24.0, r.center().y + 2.0));
+    let resp = ui.interact(track.expand2(vec2(10.0, 16.0)), id, Sense::click_and_drag());
+    if resp.clicked() || resp.drag_started() {
+        resp.request_focus();
+    }
+    let mut value = ui.data(|d| d.get_temp::<i32>(id)).unwrap_or(l.value);
+    if let Some(p) = resp.interact_pointer_pos() {
+        let t = ((p.x - track.left()) / track.width()).clamp(0.0, 1.0);
+        value = l.snap(l.min + (t * (l.max - l.min) as f32).round() as i32);
+        ui.data_mut(|d| d.insert_temp(id, value));
+    }
+    let mut done = resp.clicked() || resp.drag_stopped();
+    if resp.has_focus() {
+        // Las flechas afinan de uno en uno en vez de saltar a otro control.
+        let filter = egui::EventFilter { horizontal_arrows: true, ..Default::default() };
+        ui.memory_mut(|m| m.set_focus_lock_filter(id, filter));
+        let count = |k| ui.input(|i| i.num_presses(k)) as i32;
+        let moved = count(egui::Key::ArrowRight) - count(egui::Key::ArrowLeft);
+        if moved != 0 {
+            value = l.snap(value + moved * l.step.max(1));
+            done = true;
+        }
+    }
+    resp.widget_info(|| egui::WidgetInfo::slider(true, value as f64, l.label));
+    let x = track.left() + track.width() * (value - l.min) as f32 / (l.max - l.min).max(1) as f32;
+    // El numero tambien se puede escribir o arrastrar: el limite de FPS llega a 1000.
+    let area = Rect::from_min_size(right.left_center() + vec2(12.0, -14.0), vec2(74.0, 28.0));
+    let mut child = ui.new_child(egui::UiBuilder::new().max_rect(area).id_salt(id));
+    let look = &mut child.visuals_mut().widgets;
+    for w in [&mut look.inactive, &mut look.hovered, &mut look.active] {
+        (w.weak_bg_fill, w.bg_fill, w.bg_stroke) = (CARD, CARD, Stroke::new(1.0, LINE));
+    }
+    look.hovered.bg_stroke.color = DIM;
+    let mut typed = value;
+    let number = egui::DragValue::new(&mut typed)
+        .range(l.min..=l.max)
+        .speed(0.2 * l.step.max(1) as f64)
+        .suffix(format!(" {}", l.unit))
+        .update_while_editing(false);
+    let field = child.add_sized(area.size(), number);
+    if field.changed() {
+        value = l.snap(typed);
+        ui.data_mut(|d| d.insert_temp(id, value));
+        done |= !field.dragged();
+    }
+    done |= field.drag_stopped();
+    ui.painter().rect_filled(track, 2.0, LINE);
+    ui.painter().rect_filled(Rect::from_min_max(track.min, Pos2::new(x, track.bottom())), 2.0, RED);
+    if resp.hovered() || resp.dragged() || resp.has_focus() {
+        ui.painter().circle_filled(Pos2::new(x, r.center().y), 14.0, Color32::from_white_alpha(28));
+    }
+    ui.painter().rect_filled(Rect::from_center_size(Pos2::new(x, r.center().y), vec2(11.0, 20.0)), 2.0, Color32::WHITE);
+    resp.on_hover_cursor(CursorIcon::PointingHand);
+    if done {
+        ui.data_mut(|d| d.remove::<i32>(id));
+    }
+    (done && value != l.value).then_some(value)
+}
+
 /// Bloques de filas; las que van juntas comparten bloque, como el escalado o el color.
 fn blocks(ui: &mut egui::Ui, s: &mut State, group: &str, names: &[&[&str]]) {
     ui.scope(|ui| {
@@ -566,11 +639,22 @@ fn blocks(ui: &mut egui::Ui, s: &mut State, group: &str, names: &[&[&str]]) {
                 if i > 0 {
                     ui.add_space(2.0);
                 }
-                if let Some(on) = feature_row(ui, f, i == 0, i + 1 == list.len()) {
-                    s.requests.push((f.group.clone(), f.name, on));
+                // Como en Adrenalin, los niveles aparecen al activar la funcion.
+                let levels: &[Level] = if f.enabled == Some(true) && f.writable() { &f.levels } else { &[] };
+                let last = i + 1 == list.len();
+                let mut change = feature_row(ui, f, i == 0, last && levels.is_empty()).map(Change::On);
+                for (k, l) in levels.iter().enumerate() {
+                    ui.add_space(2.0);
+                    let id = ui.scope_id().with(("level", &f.group, f.name, k));
+                    if let Some(v) = level_row(ui, l, id, last && k + 1 == levels.len()) {
+                        change = Some(Change::Level(k, v));
+                    }
+                }
+                if let Some(change) = change {
+                    s.requests.push((f.group.clone(), f.name, change));
                     // Respuesta inmediata; el driver confirma o corrige enseguida.
                     if let Some(own) = s.features.iter_mut().find(|o| o.group == f.group && o.name == f.name) {
-                        own.enabled = Some(on);
+                        own.apply(change);
                     }
                 }
             }
@@ -1049,11 +1133,48 @@ mod tests {
 
     #[test]
     fn click_asks_for_one_change() {
-        let f = Feature { group: "Gráficos".into(), name: "Boost", supported: true, enabled: Some(false), detail: String::new() };
+        let f = Feature { group: "Gráficos".into(), name: "Boost", supported: true, enabled: Some(false), detail: String::new(), levels: vec![] };
         let state = Mutex::new(State { features: vec![f], ..Default::default() });
         click(&context(), &state, "Boost");
-        assert_eq!(crate::lock(&state).requests, [("Gráficos".to_owned(), "Boost", true)]);
+        assert_eq!(crate::lock(&state).requests, [("Gráficos".to_owned(), "Boost", Change::On(true))]);
         assert_eq!(enabled(&state, "Boost"), Some(true));
+    }
+
+    #[test]
+    fn dragging_a_level_asks_once_on_release() {
+        let level = Level { label: "Resolución mínima", unit: "%", value: 50, min: 50, max: 80, step: 1 };
+        let f = Feature { group: "Gráficos".into(), name: "Boost", supported: true, enabled: Some(true), detail: String::new(), levels: vec![level] };
+        let state = Mutex::new(State { features: vec![f], ..Default::default() });
+        let ctx = context();
+        let frame = |events| {
+            let input = RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(COLUMN, 200.0))), events, ..Default::default() };
+            let _ = ctx.run_ui(input, |ui| blocks(ui, &mut crate::lock(&state), "Gráficos", &[&["Boost"]]));
+            crate::lock(&state).requests.len()
+        };
+        let at = |x| Pos2::new(x, 86.0);
+        let button = |x, pressed| Event::PointerButton { pos: at(x), button: PointerButton::Primary, pressed, modifiers: Default::default() };
+        frame(vec![]);
+        frame(vec![Event::PointerMoved(at(520.0))]);
+        frame(vec![button(520.0, true)]);
+        for x in [560.0, 600.0, 700.0, COLUMN] {
+            assert_eq!(frame(vec![Event::PointerMoved(at(x))]), 0);
+        }
+        assert_eq!(frame(vec![button(COLUMN, false)]), 1);
+        let left = Event::Key { key: egui::Key::ArrowLeft, physical_key: None, pressed: true, repeat: false, modifiers: Default::default() };
+        frame(vec![left]);
+        let asked: Vec<Change> = crate::lock(&state).requests.iter().map(|r| r.2).collect();
+        assert_eq!(asked, [Change::Level(0, 80), Change::Level(0, 79)]);
+        // Escribir el numero: clic en el campo, texto e Intro.
+        frame(vec![Event::PointerMoved(at(450.0))]);
+        frame(vec![button(450.0, true)]);
+        frame(vec![button(450.0, false)]);
+        frame(vec![]);
+        frame(vec![Event::Text("63".into())]);
+        let enter = Event::Key { key: egui::Key::Enter, physical_key: None, pressed: true, repeat: false, modifiers: Default::default() };
+        frame(vec![enter]);
+        frame(vec![]);
+        assert_eq!(crate::lock(&state).requests.last().unwrap().2, Change::Level(0, 63));
+        assert_eq!(crate::lock(&state).requests.len(), 3);
     }
 
     /// Cambia Enhanced Sync de verdad y lo deja como estaba.
@@ -1075,7 +1196,7 @@ mod tests {
             std::thread::sleep(Duration::from_secs(1));
             let read = enabled(&state, NAME);
             if read.is_none() {
-                crate::lock(&state).requests.push(("Gráficos".into(), NAME, before.unwrap()));
+                crate::lock(&state).requests.push(("Gráficos".into(), NAME, Change::On(before.unwrap())));
                 std::thread::sleep(Duration::from_secs(1));
             }
             read

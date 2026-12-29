@@ -17,7 +17,7 @@ pub struct State {
     /// La lista de funciones solo se relee mientras se esta mirando.
     pub want_features: bool,
     /// Cambios pedidos desde la ventana y pendientes de enviar al driver.
-    pub requests: Vec<(String, &'static str, bool)>,
+    pub requests: Vec<(String, &'static str, gpu::Change)>,
     /// Segundos entre lecturas de metricas; 0 equivale a 1.
     pub interval: f32,
     /// Registro en curso a un archivo CSV.
@@ -44,15 +44,19 @@ fn main() -> eframe::Result {
         && flag == "--set"
     {
         window::attach_console();
-        let on = match value.as_str() {
-            "on" => true,
-            "off" => false,
-            _ => {
-                eprintln!("Usa on u off");
-                std::process::exit(2)
-            }
+        // Varios niveles se separan con una coma: `--set Chill 60,120`.
+        let changes: Vec<gpu::Change> = match value.as_str() {
+            "on" => vec![gpu::Change::On(true)],
+            "off" => vec![gpu::Change::On(false)],
+            _ => match value.split(',').map(str::parse).collect::<Result<Vec<i32>, _>>() {
+                Ok(v) => v.into_iter().enumerate().map(|(i, v)| gpu::Change::Level(i, v)).collect(),
+                Err(_) => {
+                    eprintln!("Usa on, off o un número");
+                    std::process::exit(2)
+                }
+            },
         };
-        if let Err(e) = gpu::Gpu::open().and_then(|g| g.set("Gráficos", name, on)) {
+        if let Err(e) = gpu::Gpu::open().and_then(|g| changes.iter().try_for_each(|c| g.set("Gráficos", name, *c))) {
             eprintln!("{e}");
             std::process::exit(1)
         }
@@ -120,8 +124,8 @@ fn session(state: &Mutex<State>, ctx: &egui::Context) -> String {
             let interval = if s.interval > 0.0 { s.interval } else { 1.0 };
             (std::mem::take(&mut s.requests), s.want_features, interval, s.log.as_ref().map(|l| l.0.clone()))
         };
-        for (group, name, on) in requests {
-            let notice = gpu.set(&group, name, on).err().map(|e| format!("{name}: {e}"));
+        for (group, name, change) in requests {
+            let notice = gpu.set(&group, name, change).err().map(|e| format!("{name}: {e}"));
             // Se relee todo: el driver puede apagar otras funciones incompatibles.
             let features = gpu.features();
             let mut s = lock(state);
