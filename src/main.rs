@@ -125,7 +125,11 @@ fn session(state: &Mutex<State>, ctx: &egui::Context) -> String {
             (std::mem::take(&mut s.requests), s.want_features, interval, s.log.as_ref().map(|l| l.0.clone()))
         };
         for (group, name, change) in requests {
-            let notice = gpu.set(&group, name, change).err().map(|e| format!("{name}: {e}"));
+            let notice = match gpu.set(&group, name, change) {
+                Err(e) => Some(format!("{name}: {e}")),
+                Ok(()) if name == gpu::SHADER_CACHE => Some("Caché de sombreadores borrada. Los juegos la irán creando de nuevo.".into()),
+                Ok(()) => None,
+            };
             // Se relee todo: el driver puede apagar otras funciones incompatibles.
             let features = gpu.features();
             let mut s = lock(state);
@@ -191,6 +195,10 @@ fn probe() {
             group = f.group.clone();
         }
         println!("  {:<30} {:<14} {}", f.name, f.status(), f.detail);
+        for l in &f.levels {
+            let now = l.options.iter().find(|o| o.0 == l.value).map_or(format!("{} {}", l.value, l.unit), |o| o.1.into());
+            println!("    {:<28} {now}", l.label);
+        }
     }
     println!("\n{:#?}", g.metrics());
     let t = Instant::now();

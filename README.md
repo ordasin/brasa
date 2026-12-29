@@ -2,7 +2,7 @@
 
 **Un panel ligero para tarjetas gráficas AMD Radeon en Windows, hecho en Rust.**
 
-> **Versión experimental (0.2.0).** Solo se ha probado en una Radeon RX 6600 con
+> **Versión experimental (0.3.0).** Solo se ha probado en una Radeon RX 6600 con
 > Windows 11. Todavía no hace todo lo que hace AMD Software: Adrenalin.
 
 ![Página de gráficos de Brasa](docs/graficos.png)
@@ -62,6 +62,7 @@ en un archivo CSV, que se abre con Excel, en `Documentos\Brasa`.
 | Filtrado anisótropo | Mejora las texturas vistas de lado |
 | FreeSync | Sincroniza el monitor con la gráfica |
 | Superresolución virtual (VSR) | Dibuja por encima de la resolución del monitor |
+| FSR forzado por el driver | Usa una versión más reciente de FSR en juegos compatibles |
 | Escalado por GPU y por enteros | Decide cómo se amplía la imagen |
 
 Al activar algunas aparece debajo su nivel. Puedes arrastrarlo, escribir el número
@@ -74,8 +75,21 @@ o usar las flechas del teclado:
 | Nitidez de imagen (RIS) | Intensidad |
 | Super Resolution (RSR) | Nitidez |
 | Límite de FPS (FRTC) | FPS máximos |
+| Filtrado anisótropo | Nivel, de 2x a 16x |
 
 Los límites de cada nivel los marca el driver, así que dependen de tu gráfica.
+
+### Elegir modos y color
+
+| Ajuste | Qué eliges |
+| --- | --- |
+| Sincronización vertical | Encendida, apagada o lo que pida el juego |
+| Antialiasing | Lo que pida el juego, mejorarlo o anularlo con tu nivel y método |
+| Teselación | Automática, la del juego o un nivel máximo |
+| Modo de escalado | Mantener la proporción, llenar la pantalla o centrar |
+| Profundidad y formato de color | Solo los que admite tu monitor; la pantalla parpadea al cambiarlos |
+| Color personalizado | Temperatura, brillo, tono, contraste y saturación, con botón para restablecer |
+| Caché de sombreadores | Botón para borrarla si un juego va a tirones; pide confirmación |
 
 Son ajustes generales, para todos los juegos. Si tu gráfica o tu monitor no
 admiten una función, Brasa lo indica y no muestra el interruptor.
@@ -83,8 +97,7 @@ admiten una función, Brasa lo indica y no muestra el interruptor.
 ### Consultar la configuración
 
 Brasa también muestra, sin poder cambiarlos todavía, los límites de frecuencia,
-voltaje, potencia y ventilador, el formato de color de la pantalla y los datos de
-tu equipo. Hay un buscador para encontrar cualquier función.
+voltaje, potencia y ventilador, y los datos de tu equipo. Hay un buscador para encontrar cualquier función.
 
 ### Dejarlo en segundo plano
 
@@ -130,10 +143,11 @@ Para repetir la última, define `BRASA_BENCH=1` y abre `brasa.exe` desde una con
 
 1. Perfiles distintos para cada juego.
 2. Cambiar ventilador, potencia, frecuencia y voltaje, con vuelta a fábrica.
-3. Elegir el modo de sincronización vertical, antialiasing, escalado y color.
+3. Crear resoluciones personalizadas.
 4. Grabar la pantalla y mostrar datos encima del juego.
 
 Sin probar todavía: los FPS dentro de un juego, los interruptores de pantalla,
+cambiar la profundidad o el formato de color, borrar la caché de sombreadores,
 equipos con varios monitores o varias gráficas y un reinicio del driver con
 Brasa abierta.
 

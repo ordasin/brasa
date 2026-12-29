@@ -1,6 +1,6 @@
 use crate::{
     State,
-    gpu::{CSV_HEADER, Change, Feature, Level, Metrics},
+    gpu::{CSV_HEADER, Change, Feature, Level, Metrics, CUSTOM_COLOR, SHADER_CACHE},
     window,
 };
 use eframe::egui::{
@@ -487,6 +487,11 @@ fn describe(name: &str) -> &'static str {
         "Filtrado anisótropo" => "Mejora las texturas vistas en ángulo",
         "Teselación" => "Nivel de detalle de la geometría",
         "FSR forzado por el driver" => "Usa una versión más reciente de FSR en juegos compatibles",
+        SHADER_CACHE => "Útil si un juego va a tirones o se ve mal",
+        "Modo de escalado" => "Cómo se llena la pantalla con otra resolución",
+        "Profundidad de color" => "La pantalla parpadea un instante al cambiarla",
+        "Formato de píxel" => "La pantalla parpadea un instante al cambiarlo",
+        CUSTOM_COLOR => "Colores de toda la pantalla, no solo de los juegos",
         "HDCP" => "Protección de contenido en vídeo comercial",
         "Vari-Bright" => "Ajusta el brillo para ahorrar batería",
         "Escalado por GPU" => "La gráfica adapta la imagen al monitor",
@@ -511,7 +516,7 @@ fn fact(ui: &egui::Ui, center: Pos2, label: &str, value: &str, note: &str) {
 }
 
 /// Fila de ajuste: nombre y descripcion a la izquierda, estado e interruptor a la derecha.
-fn feature_row(ui: &mut egui::Ui, f: &Feature, first: bool, last: bool) -> Option<bool> {
+fn feature_row(ui: &mut egui::Ui, f: &Feature, first: bool, last: bool) -> Option<Change> {
     let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 56.0), Sense::hover());
     let (t, b) = (if first { 3 } else { 0 }, if last { 3 } else { 0 });
     let split = r.left() + (r.width() / 2.0).round();
@@ -534,6 +539,14 @@ fn feature_row(ui: &mut egui::Ui, f: &Feature, first: bool, last: bool) -> Optio
             ui.interact(Rect::from_center_size(c, Vec2::splat(18.0)), id, Sense::hover()).on_hover_text(about);
         }
     }
+    let id = ui.scope_id().with(("main", &f.group, f.name));
+    if let Some(l) = f.main_choice() {
+        return dropdown(ui, right, l, id).map(|v| Change::Level(0, v));
+    }
+    if f.supported && matches!(f.name, SHADER_CACHE | CUSTOM_COLOR) {
+        let (label, again) = if f.name == SHADER_CACHE { ("Borrar", "Pulsa otra vez para borrar") } else { ("Restablecer", "Pulsa otra vez") };
+        return confirm_button(ui, right, id, label, again).then_some(Change::Run);
+    }
     let status = match (f.supported, f.enabled, f.detail.is_empty()) {
         (false, ..) => "No compatible".into(),
         (_, _, true) => f.status().to_string(),
@@ -554,8 +567,67 @@ fn feature_row(ui: &mut egui::Ui, f: &Feature, first: bool, last: bool) -> Optio
         ui.painter().circle_filled(knob, 12.0, Color32::from_white_alpha(28));
     }
     ui.painter().circle_filled(knob, 8.0, Color32::WHITE);
-    resp.on_hover_cursor(CursorIcon::PointingHand).clicked().then_some(!on)
+    resp.on_hover_cursor(CursorIcon::PointingHand).clicked().then_some(Change::On(!on))
 }
+
+/// Texto y flecha; al pulsar se abre la lista de opciones.
+fn dropdown(ui: &mut egui::Ui, r: Rect, l: &Level, id: egui::Id) -> Option<i32> {
+    let resp = ui.interact(r, id, Sense::click()).on_hover_cursor(CursorIcon::PointingHand);
+    let active = resp.hovered() || resp.has_focus();
+    let color = if active { TEXT } else { DIM };
+    let now = l.options.iter().find(|o| o.0 == l.value).map_or("Otro valor", |o| o.1);
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::ComboBox, true, now));
+    if active {
+        ui.painter().rect_filled(r, 3.0, HOVER);
+    }
+    clipped(ui, r.left_top() + vec2(16.0, 18.0), r.width() - 64.0, now, 14.0, color);
+    chevron(ui.painter(), r.right_center() - vec2(28.0, 0.0), true, color);
+    let mut picked = None;
+    let frame = egui::Frame::new().fill(TITLE).stroke(Stroke::new(1.0, LINE)).corner_radius(3);
+    egui::Popup::menu(&resp).frame(frame).show(|ui| {
+        ui.spacing_mut().item_spacing = Vec2::ZERO;
+        for (v, text) in &l.options {
+            let (o, resp) = ui.allocate_exact_size(vec2(r.width() - 2.0, 38.0), Sense::click());
+            resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, *v == l.value, *text));
+            if *v == l.value {
+                ui.painter().rect_filled(o, 0.0, RED);
+            } else if resp.hovered() || resp.has_focus() {
+                ui.painter().rect_filled(o, 0.0, LINE);
+            }
+            ui.painter().text(o.left_center() + vec2(16.0, 0.0), Align2::LEFT_CENTER, *text, regular(14.0), TEXT);
+            if resp.clicked() {
+                picked = Some(*v).filter(|v| *v != l.value);
+            }
+        }
+    });
+    picked
+}
+
+/// Boton que pide una segunda pulsacion durante cuatro segundos.
+fn confirm_button(ui: &mut egui::Ui, r: Rect, id: egui::Id, label: &str, again: &str) -> bool {
+    let now = ui.input(|i| i.time);
+    let armed = ui.data(|d| d.get_temp::<f64>(id)).is_some_and(|t| now < t);
+    let b = Rect::from_min_size(r.left_center() + vec2(12.0, -18.0), vec2((r.width() - 24.0).min(240.0), 36.0));
+    let resp = ui.interact(b, id, Sense::click()).on_hover_cursor(CursorIcon::PointingHand);
+    let label = if armed { again } else { label };
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, label));
+    if armed {
+        ui.painter().rect_filled(b, 3.0, RED);
+        ui.ctx().request_repaint_after_secs(1.0);
+    } else {
+        let line = if resp.hovered() || resp.has_focus() { DIM } else { LINE };
+        ui.painter().rect_stroke(b, 3.0, Stroke::new(2.0, line), StrokeKind::Inside);
+    }
+    ui.painter().text(b.center(), Align2::CENTER_CENTER, label, regular(14.0), TEXT);
+    if !resp.clicked() {
+        return false;
+    }
+    // Un plazo ya vencido equivale a no haber pulsado.
+    let until = if armed { 0.0 } else { now + 4.0 };
+    ui.data_mut(|d| d.insert_temp(id, until));
+    armed
+}
+
 
 /// Fila con deslizador. Devuelve el valor al soltarlo, no durante el arrastre: asi el driver recibe un solo cambio.
 fn level_row(ui: &mut egui::Ui, l: &Level, id: egui::Id, last: bool) -> Option<i32> {
@@ -568,6 +640,9 @@ fn level_row(ui: &mut egui::Ui, l: &Level, id: egui::Id, last: bool) -> Option<i
     ui.painter().rect_filled(left, CornerRadius { nw: 0, sw: b, ne: 0, se: 0 }, CELL);
     ui.painter().rect_filled(right, CornerRadius { ne: 0, se: b, nw: 0, sw: 0 }, CARD);
     ui.painter().text(left.left_center() + vec2(16.0, 0.0), Align2::LEFT_CENTER, l.label, regular(14.0), TEXT);
+    if !l.options.is_empty() {
+        return dropdown(ui, right, l, id);
+    }
 
     let track = Rect::from_min_max(Pos2::new(right.left() + 112.0, r.center().y - 2.0), Pos2::new(r.right() - 24.0, r.center().y + 2.0));
     let resp = ui.interact(track.expand2(vec2(10.0, 16.0)), id, Sense::click_and_drag());
@@ -606,7 +681,7 @@ fn level_row(ui: &mut egui::Ui, l: &Level, id: egui::Id, last: bool) -> Option<i
     let number = egui::DragValue::new(&mut typed)
         .range(l.min..=l.max)
         .speed(0.2 * l.step.max(1) as f64)
-        .suffix(format!(" {}", l.unit))
+        .suffix(if l.unit.is_empty() { String::new() } else { format!(" {}", l.unit) })
         .update_while_editing(false);
     let field = child.add_sized(area.size(), number);
     if field.changed() {
@@ -640,14 +715,16 @@ fn blocks(ui: &mut egui::Ui, s: &mut State, group: &str, names: &[&[&str]]) {
                     ui.add_space(2.0);
                 }
                 // Como en Adrenalin, los niveles aparecen al activar la funcion.
-                let levels: &[Level] = if f.enabled == Some(true) && f.writable() { &f.levels } else { &[] };
+                let open = f.supported && if f.enabled.is_some() { f.enabled == Some(true) && f.writable() } else { true };
+                let skip = f.main_choice().is_some() as usize;
+                let levels: &[Level] = if open { &f.levels[skip..] } else { &[] };
                 let last = i + 1 == list.len();
-                let mut change = feature_row(ui, f, i == 0, last && levels.is_empty()).map(Change::On);
+                let mut change = feature_row(ui, f, i == 0, last && levels.is_empty());
                 for (k, l) in levels.iter().enumerate() {
                     ui.add_space(2.0);
                     let id = ui.scope_id().with(("level", &f.group, f.name, k));
                     if let Some(v) = level_row(ui, l, id, last && k + 1 == levels.len()) {
-                        change = Some(Change::Level(k, v));
+                        change = Some(Change::Level(k + skip, v));
                     }
                 }
                 if let Some(change) = change {
@@ -1142,7 +1219,7 @@ mod tests {
 
     #[test]
     fn dragging_a_level_asks_once_on_release() {
-        let level = Level { label: "Resolución mínima", unit: "%", value: 50, min: 50, max: 80, step: 1 };
+        let level = Level { label: "Resolución mínima", unit: "%", value: 50, min: 50, max: 80, step: 1, options: vec![] };
         let f = Feature { group: "Gráficos".into(), name: "Boost", supported: true, enabled: Some(true), detail: String::new(), levels: vec![level] };
         let state = Mutex::new(State { features: vec![f], ..Default::default() });
         let ctx = context();
@@ -1175,6 +1252,59 @@ mod tests {
         frame(vec![]);
         assert_eq!(crate::lock(&state).requests.last().unwrap().2, Change::Level(0, 63));
         assert_eq!(crate::lock(&state).requests.len(), 3);
+    }
+
+    /// La cache solo se borra con dos pulsaciones, y una lista envia lo elegido.
+    #[test]
+    fn cache_needs_two_clicks() {
+        let f = Feature { group: "Gráficos".into(), name: SHADER_CACHE, supported: true, enabled: None, detail: String::new(), levels: vec![] };
+        let state = Mutex::new(State { features: vec![f], ..Default::default() });
+        let ctx = context();
+        let press = || {
+            let pos = Pos2::new(COLUMN / 2.0 + 60.0, 28.0);
+            let button = |pressed| Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Default::default() };
+            for events in [vec![Event::PointerMoved(pos)], vec![button(true)], vec![button(false)], vec![]] {
+                let screen = Rect::from_min_size(Pos2::ZERO, vec2(COLUMN, 200.0));
+                let input = RawInput { screen_rect: Some(screen), events, ..Default::default() };
+                let _ = ctx.run_ui(input, |ui| blocks(ui, &mut crate::lock(&state), "Gráficos", &[&[SHADER_CACHE]]));
+            }
+            crate::lock(&state).requests.len()
+        };
+        assert_eq!(press(), 0);
+        assert_eq!(press(), 1);
+        assert_eq!(crate::lock(&state).requests[0].2, Change::Run);
+    }
+
+    #[test]
+    fn list_sends_the_picked_option() {
+        let options = vec![(0, "Uno"), (1, "Dos"), (2, "Tres")];
+        let level = Level { label: "Modo", unit: "", value: 0, min: 0, max: 0, step: 1, options };
+        let name = "Sincronización vertical";
+        let f = Feature { group: "Gráficos".into(), name, supported: true, enabled: None, detail: String::new(), levels: vec![level] };
+        let state = Mutex::new(State { features: vec![f], ..Default::default() });
+        let ctx = context();
+        // Dibuja, pulsa donde este el texto y devuelve si lo encontro.
+        let frame = |events| {
+            let screen = Rect::from_min_size(Pos2::ZERO, vec2(COLUMN, 400.0));
+            let input = RawInput { screen_rect: Some(screen), events, ..Default::default() };
+            ctx.run_ui(input, |ui| blocks(ui, &mut crate::lock(&state), "Gráficos", &[&[name]]))
+        };
+        let click = |text: &str| {
+            frame(vec![]);
+            let found = frame(vec![]).shapes.into_iter().find_map(|s| match s.shape {
+                Shape::Text(t) if t.galley.text() == text => Some(t.visual_bounding_rect().center()),
+                _ => None,
+            });
+            let pos = found.unwrap_or_else(|| panic!("no se ve «{text}»"));
+            let button = |pressed| Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Default::default() };
+            for events in [vec![Event::PointerMoved(pos)], vec![button(true)], vec![button(false)], vec![]] {
+                frame(events);
+            }
+        };
+        click("Uno");
+        assert!(crate::lock(&state).requests.is_empty());
+        click("Dos");
+        assert_eq!(crate::lock(&state).requests.iter().map(|r| r.2).collect::<Vec<_>>(), [Change::Level(0, 1)]);
     }
 
     /// Cambia Enhanced Sync de verdad y lo deja como estaba.
