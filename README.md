@@ -28,6 +28,8 @@ tiene que seguir instalado. Brasa es otra ventana para manejarlo.
 El archivo no está firmado, así que Windows puede avisar de que no conoce al autor.
 Si prefieres no fiarte de un `.exe`, puedes [compilarla tú](#cómo-compilarla).
 
+En [Cambios](CHANGELOG.md) está explicado qué trae cada versión.
+
 ## Qué puedes hacer
 
 ### Ver tu gráfica en directo
@@ -96,6 +98,8 @@ el interruptor.
 
 ### Un perfil para cada juego
 
+![Perfiles por juego](docs/juegos.png)
+
 En **Juegos** puedes agregar un programa que tengas abierto o buscar su archivo, y
 elegir qué ajustes gráficos quieres solo para él. Los de pantalla y Super Resolution
 (RSR) son siempre generales.
@@ -114,6 +118,8 @@ el primero que se abrió.
 Los perfiles se guardan en tu equipo, en `%APPDATA%\Brasa\perfiles.txt`.
 
 ### Ventilador y potencia
+
+![Ajuste de potencia y ventilador](docs/ajuste.png)
 
 En **Rendimiento → Ajuste** puedes cambiar:
 
