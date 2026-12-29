@@ -6,6 +6,10 @@ use std::path::Path;
 /// Ajuste (funcion, nivel) y su valor. El nivel vacio es el interruptor: 1 encendido, 0 apagado.
 pub type Values = BTreeMap<(String, String), i32>;
 
+/// No va en los perfiles: necesita el escalado por GPU, y el driver puede dejarlo encendido sin poder apagarlo.
+/// Si el usuario la tenia puesta y otra funcion del perfil la apaga, si se le devuelve al cerrar el juego.
+pub const NOT_IN_PROFILES: &str = "Super Resolution (RSR)";
+
 /// Al encender una, el driver apaga la otra sin avisar. Medido en una RX 6600 con `finds_rivals`.
 const RIVALS: [(&str, &str); 4] = [
     ("Anti-Lag", "Chill"),
@@ -61,9 +65,16 @@ pub fn values(features: &[Feature]) -> Values {
     out
 }
 
+/// Lo que se guarda en un perfil.
+pub fn profile_values(features: &[Feature]) -> Values {
+    let mut out = values(features);
+    out.retain(|(f, _), _| f != NOT_IN_PROFILES);
+    out
+}
+
 /// Las funciones de grafica con los valores de un perfil, para editarlo con los mismos controles.
 pub fn overlay(features: &[Feature], values: &Values) -> Vec<Feature> {
-    let ours = |f: &&Feature| f.group == "Gráficos" && f.supported && (f.enabled.is_some() || !f.levels.is_empty());
+    let ours = |f: &&Feature| f.group == "Gráficos" && f.name != NOT_IN_PROFILES && f.supported && (f.enabled.is_some() || !f.levels.is_empty());
     let mut out: Vec<Feature> = features.iter().filter(ours).cloned().collect();
     for f in &mut out {
         // Describe el estado real, no el del perfil.
@@ -211,7 +222,12 @@ fn write_file(path: &Path, text: &str) -> std::io::Result<()> {
 
 pub fn load(dir: &Path) -> std::io::Result<Vec<Profile>> {
     let text = read_file(&dir.join("perfiles.txt"))?.unwrap_or_default();
-    Ok(sections(&text).into_iter().map(|(path, values)| Profile { path, values }).collect())
+    let profile = |(path, mut values): (String, Values)| {
+        // Los perfiles de versiones anteriores si la incluian.
+        values.retain(|(f, _), _| f != NOT_IN_PROFILES);
+        Profile { path, values }
+    };
+    Ok(sections(&text).into_iter().map(profile).collect())
 }
 pub fn save(dir: &Path, profiles: &[Profile]) -> std::io::Result<()> {
     let mut text = String::new();
@@ -255,13 +271,13 @@ mod tests {
         fn write(&self, name: &str, change: Change) -> Result<(), String> {
             *self.1.borrow_mut() += 1;
             let mut all = self.0.borrow_mut();
-            let rival = match name {
-                "Boost" => "Chill",
-                "Chill" => "Boost",
-                _ => "",
+            let rivals: &[&str] = match name {
+                "Boost" => &["Chill", NOT_IN_PROFILES],
+                "Chill" => &["Boost"],
+                _ => &[],
             };
             if change == Change::On(true) {
-                all.iter_mut().filter(|f| f.name == rival).for_each(|f| f.enabled = Some(false));
+                all.iter_mut().filter(|f| rivals.contains(&f.name)).for_each(|f| f.enabled = Some(false));
             }
             let f = all.iter_mut().find(|f| f.name == name).ok_or("no existe")?;
             if let Change::Level(i, v) = change
@@ -298,7 +314,8 @@ mod tests {
         let all = g.read();
         println!("una lectura: {:?}", start.elapsed());
         let before = values(&all);
-        let names: Vec<_> = all.iter().filter(|f| f.supported && f.writable()).map(|f| f.name).collect();
+        let rsr = g.may_test_rsr();
+        let names: Vec<_> = all.iter().filter(|f| f.supported && f.writable() && (rsr || f.name != NOT_IN_PROFILES)).map(|f| f.name).collect();
         let on = |name: &str| g.read().iter().any(|f| f.name == name && f.enabled == Some(true));
         let set = |name: &str, v| drop(g.write(name, Change::On(v)));
         names.iter().for_each(|n| set(n, false));
@@ -329,7 +346,8 @@ mod tests {
         let errors = write(&g, &before);
         println!("restaurar: {:?} {errors:?}\nrivales: {found:?}\ntotal {:?}", start.elapsed(), names);
         assert_eq!(values(&g.read()), before);
-        assert_eq!(found, RIVALS);
+        let known: Vec<_> = RIVALS.into_iter().filter(|r| rsr || r.1 != NOT_IN_PROFILES).collect();
+        assert_eq!(found, known);
     }
 
     #[test]
@@ -381,6 +399,33 @@ mod tests {
         let mut want = before;
         want.insert(key("Chill", "FPS máximos"), 200);
         assert_eq!(values(&d.read()), want);
+    }
+
+    /// Un perfil antiguo con RSR no la toca, y si Boost la apaga, el usuario la recupera.
+    #[test]
+    fn rsr_stays_out_of_profiles() {
+        let d = fake();
+        d.write("Boost", Change::On(false)).unwrap();
+        let rsr = Feature { group: "Gráficos".into(), name: NOT_IN_PROFILES, supported: true, enabled: Some(true), detail: String::new(), levels: vec![level("Nitidez", 75, vec![])] };
+        d.0.borrow_mut().push(rsr);
+        let before = values(&d.read());
+        assert!(profile_values(&d.read()).keys().all(|k| k.0 != NOT_IN_PROFILES));
+        assert!(overlay(&d.read(), &before).iter().all(|f| f.name != NOT_IN_PROFILES));
+        let dir = std::env::temp_dir().join(format!("brasa-rsr-{}", std::process::id()));
+        let mut old = Profile { path: r"C:\a.exe".into(), values: before.clone() };
+        old.values.insert(key(NOT_IN_PROFILES, ""), 0);
+        save(&dir, std::slice::from_ref(&old)).unwrap();
+        let mut p = load(&dir).unwrap().remove(0);
+        std::fs::remove_dir_all(&dir).unwrap();
+        let (a, errors) = apply(&d, &p, before.clone());
+        assert!(errors.is_empty() && values(&d.read()) == before, "un perfil sin cambios no toca nada");
+        assert!(restore(&d, &a).is_empty());
+        p.values.insert(key("Boost", ""), 1);
+        let (a, errors) = apply(&d, &p, before.clone());
+        assert!(errors.is_empty(), "{errors:?}");
+        assert_eq!(values(&d.read())[&key(NOT_IN_PROFILES, "")], 0);
+        assert!(restore(&d, &a).is_empty());
+        assert_eq!(values(&d.read()), before);
     }
 
     #[test]

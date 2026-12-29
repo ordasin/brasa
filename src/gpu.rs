@@ -728,6 +728,14 @@ impl Gpu {
         }
     }
 
+    /// RSR enciende el escalado por GPU y puede que ya no se deje apagar: solo se prueba si ya estaba encendido.
+    #[cfg(test)]
+    pub fn may_test_rsr(&self) -> bool {
+        let on = self.features().iter().any(|f| f.name == "Escalado por GPU" && f.enabled == Some(true));
+        println!("probar RSR: {on}");
+        on
+    }
+
     pub fn read_tuning(&self) -> Option<Tuning> {
         let s = com!(self.adlx, GetGPUTuningServices)?;
         let g = self.gpu.raw();
@@ -1044,7 +1052,8 @@ mod tests {
         let find = |f: &Feature| all().into_iter().find(|o| o.group == f.group && o.name == f.name).unwrap();
         let before = all();
         let mut problems = vec![];
-        for f in before.iter().filter(|f| f.supported && (f.writable() || !f.levels.is_empty())) {
+        let rsr = g.may_test_rsr();
+        for f in before.iter().filter(|f| f.supported && (f.writable() || !f.levels.is_empty()) && (rsr || f.name != crate::profiles::NOT_IN_PROFILES)) {
             let set = |c| g.set(&f.group, f.name, c);
             let screen = f.group.starts_with("Pantalla");
             // Cambiar formato o profundidad apaga la imagen un instante: solo se reescribe el valor actual.

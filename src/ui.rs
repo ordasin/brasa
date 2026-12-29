@@ -862,7 +862,7 @@ fn games(ui: &mut egui::Ui, s: &mut State, editing: &mut String, programs: &mut 
             Some(p) => *editing = p.path.clone(),
             None => {
                 *editing = path.clone();
-                s.profiles.push(profiles::Profile { path, values: profiles::values(&s.features) });
+                s.profiles.push(profiles::Profile { path, values: profiles::profile_values(&s.features) });
                 s.save_profiles = true;
             }
         }
@@ -914,6 +914,8 @@ fn profile_page(ui: &mut egui::Ui, s: &mut State, path: &str) -> Option<Page> {
     let playing = s.playing.as_deref() == Some(path);
     let text = if playing { "En uso: los cambios se aplican al momento." } else { "Se aplicará al abrir el juego. Aquí no cambias tus ajustes generales." };
     put(ui.painter(), ui.cursor().min, text, 14.0, DIM, false);
+    ui.add_space(22.0);
+    put(ui.painter(), ui.cursor().min, "RSR no se puede elegir por juego: se cambia en Gráficos.", 14.0, DIM, false);
     ui.add_space(24.0);
     let mut own = State { features: profiles::overlay(&s.features, &s.profiles[i].values), ..Default::default() };
     graphics_rows(ui, &mut own);

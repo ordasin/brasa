@@ -2,7 +2,7 @@
 
 **Un panel ligero para tarjetas gráficas AMD Radeon en Windows, hecho en Rust.**
 
-> **Versión experimental (0.5.0).** Solo se ha probado en una Radeon RX 6600 con
+> **Versión experimental (0.5.1).** Solo se ha probado en una Radeon RX 6600 con
 > Windows 11. Todavía no hace todo lo que hace AMD Software: Adrenalin.
 
 ![Página de gráficos de Brasa](docs/graficos.png)
@@ -97,8 +97,8 @@ el interruptor.
 ### Un perfil para cada juego
 
 En **Juegos** puedes agregar un programa que tengas abierto o buscar su archivo, y
-elegir qué ajustes gráficos quieres solo para él. Los de pantalla son siempre
-generales.
+elegir qué ajustes gráficos quieres solo para él. Los de pantalla y Super Resolution
+(RSR) son siempre generales.
 
 - Al abrir el juego, Brasa pone los ajustes de su perfil.
 - Al cerrarlo, o al salir de Brasa, devuelve los que tenías.
@@ -183,8 +183,9 @@ Para repetir la última, define `BRASA_BENCH=1` y abre `brasa.exe` desde una con
 2. Crear resoluciones personalizadas.
 3. Grabar la pantalla y mostrar datos encima del juego.
 
-Fallo conocido: en la RX 6600 el driver a veces acepta apagar el escalado por GPU y
-no lo hace. Brasa lo comprueba y avisa.
+Fallo conocido: en la RX 6600 el escalado por GPU se ha quedado encendido alguna vez
+y el driver no dejaba apagarlo. Brasa lo comprueba y avisa. La causa no está clara; RSR
+lo necesita, así que por ahora no se puede poner en los perfiles.
 
 Sin probar todavía: el ventilador y la potencia con la gráfica a plena carga o
 tras reiniciar el equipo, los FPS y los perfiles dentro de un juego real, los
