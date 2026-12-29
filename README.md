@@ -155,7 +155,12 @@ código, logotipos ni imágenes de AMD Software.
 | `src/window.rs` | Icono junto al reloj y ventana de Windows |
 | `src/adlx/` | Conexión con ADLX; `sys.rs` se genera con `tools/gen_adlx.py` |
 
-Las definiciones de ADLX tienen licencia MIT (ver `LICENSE-ADLX.txt`).
+## Licencia
+
+[MIT](LICENSE): puedes usar, copiar, modificar y compartir Brasa, incluso en
+proyectos comerciales, si conservas el aviso de licencia. Se ofrece sin garantía.
+Las definiciones de ADLX son de AMD y tienen su propia licencia MIT, en
+`LICENSE-ADLX.txt`.
 
 Proyecto independiente, sin relación con AMD. AMD y Radeon son marcas de Advanced
 Micro Devices, Inc.
