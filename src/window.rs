@@ -57,8 +57,8 @@ pub fn claim_single_instance() -> bool {
 }
 
 /// Una llama sencilla dibujada por codigo.
-pub fn icon_rgba() -> Vec<u8> {
-    let n = ICON as f32;
+pub fn icon_rgba(size: u32) -> Vec<u8> {
+    let n = size as f32;
     let flame = |x: f32, y: f32, scale: f32| {
         let v = 1.0 - (y - (1.0 - scale) * 0.85) / scale;
         if !(0.0..=1.0).contains(&v) {
@@ -67,9 +67,9 @@ pub fn icon_rgba() -> Vec<u8> {
         let half = 0.62 * scale * (1.0 - v).powf(0.75) * (v + 0.12).powf(0.45);
         (x - 0.5 - 0.06 * (v * 6.0).sin() * v).abs() < half
     };
-    (0..ICON * ICON)
+    (0..size * size)
         .flat_map(|i| {
-            let (x, y) = (((i % ICON) as f32 + 0.5) / n, ((i / ICON) as f32 + 0.5) / n);
+            let (x, y) = (((i % size) as f32 + 0.5) / n, ((i / size) as f32 + 0.5) / n);
             if flame(x, y, 0.5) {
                 [255, 214, 130, 255]
             } else if flame(x, y, 0.98) {
@@ -105,7 +105,7 @@ pub fn tray(ctx: eframe::egui::Context) -> Option<TrayIcon> {
         .with_menu(Box::new(menu))
         .with_menu_on_left_click(false)
         .with_tooltip(APP)
-        .with_icon(Icon::from_rgba(icon_rgba(), ICON, ICON).ok()?)
+        .with_icon(Icon::from_rgba(icon_rgba(ICON), ICON, ICON).ok()?)
         .build()
         .ok()
 }

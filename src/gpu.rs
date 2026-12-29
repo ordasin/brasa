@@ -23,6 +23,9 @@ pub struct Feature {
 }
 
 impl Feature {
+    pub fn writable(&self) -> bool {
+        self.supported && self.enabled.is_some() && self.group == "Gráficos" && self.name != "FSR forzado por el driver"
+    }
     pub fn status(&self) -> &'static str {
         match (self.supported, self.enabled) {
             (false, _) => "No disponible",
@@ -106,6 +109,40 @@ impl Gpu {
         }
         m.fps = com!(self.perf, GetCurrentFPS).and_then(|f| get!(f, FPS));
         m
+    }
+
+    /// Enciende o apaga una funcion grafica global. Es la unica escritura que hace la aplicacion.
+    pub fn set(&self, name: &str, on: bool) -> Result<(), String> {
+        let s = com!(self.adlx, Get3DSettingsServices).ok_or("El driver no ofrece ajustes gráficos")?;
+        let g = self.gpu.raw();
+        macro_rules! put {
+            ($x:expr) => {{
+                let x = $x.ok_or("El driver no ofrece esta función")?;
+                if get!(x, IsSupported) != Some(true) {
+                    return Err("Esta gráfica no admite la función".into());
+                }
+                let p = x.raw();
+                // SAFETY: `p` esta viva y la firma viene de las cabeceras oficiales.
+                unsafe { ((*(*p).vt).SetEnabled)(p, on) }
+            }};
+        }
+        let r = match name {
+            "Anti-Lag" => put!(com!(s, GetAntiLag, g)),
+            "Chill" => put!(com!(s, GetChill, g)),
+            "Boost" => put!(com!(s, GetBoost, g)),
+            "Nitidez de imagen (RIS)" => put!(com!(s, GetImageSharpening, g)),
+            "Super Resolution (RSR)" => put!(com!(s, GetRadeonSuperResolution)),
+            "Fluid Motion Frames (AFMF)" => {
+                put!(s.cast::<IADLX3DSettingsServices1>().and_then(|s| com!(s, GetAMDFluidMotionFrames)))
+            }
+            "Enhanced Sync" => put!(com!(s, GetEnhancedSync, g)),
+            "Límite de FPS (FRTC)" => put!(com!(s, GetFrameRateTargetControl, g)),
+            "Antialiasing morfológico" => put!(com!(s, GetMorphologicalAntiAliasing, g)),
+            "Filtrado anisótropo" => put!(com!(s, GetAnisotropicFiltering, g)),
+            _ => return Err(format!("«{name}» no se puede cambiar todavía")),
+        };
+        // 1 significa que ya estaba en ese estado.
+        if r == 0 || r == 1 { Ok(()) } else { Err(format!("El driver rechazó el cambio (error {r})")) }
     }
 
     pub fn features(&self) -> Vec<Feature> {
