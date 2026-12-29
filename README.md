@@ -20,6 +20,14 @@ cuenta, no recoge datos y no se conecta a internet.
 **Brasa no sustituye al driver.** El driver es lo que hace funcionar la gráfica y
 tiene que seguir instalado. Brasa es otra ventana para manejarlo.
 
+## Cómo probarla
+
+1. Descarga `brasa.exe` desde [Versiones](https://github.com/ordasin/brasa/releases).
+2. Ábrela. No hay que instalar nada, solo tener el driver de AMD.
+
+El archivo no está firmado, así que Windows puede avisar de que no conoce al autor.
+Si prefieres no fiarte de un `.exe`, puedes [compilarla tú](#cómo-compilarla).
+
 ## Qué puedes hacer
 
 ### Ver tu gráfica en directo
