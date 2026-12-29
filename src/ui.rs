@@ -1,25 +1,30 @@
 use crate::{
     State,
-    gpu::{Feature, Metrics},
+    gpu::{CSV_HEADER, Feature, Metrics},
     window,
 };
 use eframe::egui::{
-    self, Align2, Color32, CornerRadius, FontData, FontDefinitions, FontFamily, FontId, Painter, Pos2, Rect, Sense, Shape,
-    Stroke, Vec2, vec2,
+    self, Align2, Color32, CornerRadius, CursorIcon, FontData, FontDefinitions, FontFamily, FontId, Painter, Pos2, Rect,
+    ResizeDirection, Sense, Shape, Stroke, StrokeKind, Vec2, ViewportCommand, vec2,
 };
+use std::io::Write;
 use std::sync::{Arc, Mutex, atomic::Ordering};
 
-const BODY: Color32 = Color32::from_rgb(27, 23, 23);
+const TITLE: Color32 = Color32::from_rgb(48, 48, 48);
 const BAR: Color32 = Color32::from_rgb(40, 40, 40);
 const SUBBAR: Color32 = Color32::from_rgb(32, 32, 32);
-const CELL: Color32 = Color32::from_rgb(42, 42, 42);
-const CARD: Color32 = Color32::from_rgb(33, 33, 33);
-const TEXT: Color32 = Color32::from_rgb(240, 240, 240);
-const DIM: Color32 = Color32::from_rgb(150, 150, 150);
-const RED: Color32 = Color32::from_rgb(222, 0, 48);
-const GREEN: Color32 = Color32::from_rgb(92, 190, 50);
-const BLUE: Color32 = Color32::from_rgb(58, 140, 230);
+const CELL: Color32 = Color32::from_rgb(40, 40, 40);
+const CARD: Color32 = Color32::from_rgb(32, 32, 32);
+const HOVER: Color32 = Color32::from_rgb(51, 51, 51);
+const LINE: Color32 = Color32::from_rgb(64, 64, 64);
+const TEXT: Color32 = Color32::from_rgb(245, 245, 245);
+const DIM: Color32 = Color32::from_rgb(140, 140, 140);
+const RED: Color32 = Color32::from_rgb(221, 0, 49);
+const YELLOW: Color32 = Color32::from_rgb(255, 196, 37);
+const GREEN: Color32 = Color32::from_rgb(92, 200, 44);
 const GAP: f32 = 16.0;
+/// Ancho de una columna de ajustes.
+const COLUMN: f32 = 820.0;
 
 #[derive(PartialEq, Clone, Copy)]
 enum Page {
@@ -27,24 +32,38 @@ enum Page {
     Graphics,
     Metrics,
     Tuning,
-    Display,
+    Smart,
     System,
+    Display,
+    Search,
 }
 use Page::*;
-const TABS: [(Page, &str); 5] =
-    [(Home, "Inicio"), (Graphics, "Gráficos"), (Metrics, "Rendimiento"), (Display, "Pantalla"), (System, "Sistema")];
+
+/// Grupos del panel de metricas que se pueden ocultar.
+const GROUPS: [&str; 5] = ["FPS", "GPU", "Memoria de la GPU", "CPU", "Memoria del sistema"];
 
 pub struct Ui {
     state: Arc<Mutex<State>>,
     page: Page,
+    back: Vec<Page>,
+    forward: Vec<Page>,
+    query: String,
+    shown: [bool; 5],
+    /// Hilo del driver, para despertarlo al pulsar un interruptor.
+    worker: std::thread::Thread,
+    bench: Option<Bench>,
     tray: Option<tray_icon::TrayIcon>,
     logo: egui::TextureHandle,
 }
 
 impl Ui {
-    pub fn new(ctx: &egui::Context, state: Arc<Mutex<State>>) -> Self {
+    pub fn new(ctx: &egui::Context, state: Arc<Mutex<State>>, worker: std::thread::Thread) -> Self {
         ctx.set_theme(egui::Theme::Dark);
-        ctx.send_viewport_cmd(egui::ViewportCommand::SetTheme(egui::SystemTheme::Dark));
+        ctx.all_styles_mut(|s| {
+            s.visuals.override_text_color = Some(TEXT);
+            s.visuals.selection.bg_fill = RED;
+            s.visuals.window_fill = TITLE;
+        });
         // Segoe UI se lee del propio Windows; si falta, queda la fuente de egui.
         let mut fonts = FontDefinitions::default();
         for (key, file) in [("ui", "segoeui.ttf"), ("semibold", "seguisb.ttf")] {
@@ -64,55 +83,229 @@ impl Ui {
             Some("--graficos") => Graphics,
             Some("--rendimiento") => Metrics,
             Some("--ajuste") => Tuning,
+            Some("--tecnologias") => Smart,
             Some("--pantalla") => Display,
             Some("--sistema") => System,
             _ => Home,
         };
-        Self { state, page, tray: window::tray(ctx.clone()), logo }
+        let tray = window::tray(ctx.clone());
+        Self { state, page, back: vec![], forward: vec![], query: String::new(), shown: [true; 5], worker, bench: Bench::new(), tray, logo }
+    }
+
+    fn go(&mut self, page: Page) {
+        if page != self.page {
+            self.back.push(std::mem::replace(&mut self.page, page));
+            self.forward.clear();
+        }
+    }
+
+    fn title_bar(&mut self, ui: &mut egui::Ui) {
+        let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 32.0), Sense::hover());
+        ui.painter().rect_filled(r, 0.0, TITLE);
+        let ctx = ui.ctx().clone();
+        let maximized = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
+        let drag = ui.interact(r, ui.scope_id().with("title"), Sense::click_and_drag());
+        if drag.double_clicked() {
+            ctx.send_viewport_cmd(ViewportCommand::Maximized(!maximized));
+        } else if drag.drag_started() {
+            ctx.send_viewport_cmd(ViewportCommand::StartDrag);
+        }
+        for (k, label) in ["Cerrar", "Maximizar", "Minimizar"].into_iter().enumerate() {
+            let b = Rect::from_min_size(Pos2::new(r.right() - 48.0 * (k + 1) as f32, r.top()), vec2(48.0, 32.0));
+            let (clicked, color) = icon_button(ui, b, label);
+            let (c, p, s) = (b.center(), ui.painter(), Stroke::new(1.6, color));
+            match k {
+                0 => {
+                    p.line_segment([c - vec2(5.0, 5.0), c + vec2(5.0, 5.0)], s);
+                    p.line_segment([c + vec2(-5.0, 5.0), c + vec2(5.0, -5.0)], s);
+                }
+                1 => _ = p.rect_stroke(Rect::from_center_size(c, vec2(10.0, 8.0)), 0.0, s, StrokeKind::Middle),
+                _ => _ = p.line_segment([c + vec2(-6.0, 3.0), c + vec2(6.0, 3.0)], s),
+            }
+            if clicked {
+                match k {
+                    0 if self.tray.is_some() => window::hide(),
+                    0 => ctx.send_viewport_cmd(ViewportCommand::Close),
+                    1 => ctx.send_viewport_cmd(ViewportCommand::Maximized(!maximized)),
+                    _ => ctx.send_viewport_cmd(ViewportCommand::Minimized(true)),
+                }
+            }
+        }
     }
 
     fn navigation(&mut self, ui: &mut egui::Ui) {
         let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 56.0), Sense::hover());
-        let p = ui.painter().clone();
-        p.rect_filled(r, 0.0, BAR);
+        ui.painter().rect_filled(r, 0.0, BAR);
         let tile = Rect::from_min_size(r.min, Vec2::splat(56.0));
-        p.rect_filled(tile, 0.0, Color32::from_rgb(58, 22, 14));
+        ui.painter().rect_filled(tile, 0.0, Color32::from_rgb(74, 20, 12));
         let uv = Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0));
-        p.image(self.logo.id(), tile.shrink(10.0), uv, Color32::WHITE);
-        let mut x = tile.right() + 12.0;
-        for (page, label) in TABS {
-            let active = self.page == page || (page == Metrics && self.page == Tuning);
-            if tab(ui, &mut x, r, label, 19.0, active) {
-                self.page = page;
+        ui.painter().image(self.logo.id(), tile.shrink(10.0), uv, Color32::WHITE);
+        for (k, label) in ["Atrás", "Adelante"].into_iter().enumerate() {
+            let b = Rect::from_min_size(tile.right_top() + vec2(56.0 * k as f32, 0.0), Vec2::splat(56.0));
+            let list = if k == 0 { &self.back } else { &self.forward };
+            let enabled = !list.is_empty();
+            let (clicked, color) = icon_button(ui, b, label);
+            let dir = if k == 0 { -1.0 } else { 1.0 };
+            let (c, s) = (b.center(), Stroke::new(2.4, if enabled { color } else { Color32::from_gray(88) }));
+            ui.painter().line_segment([c - vec2(8.0, 0.0), c + vec2(8.0, 0.0)], s);
+            for y in [-7.0, 7.0] {
+                ui.painter().line_segment([c + vec2(8.0 * dir, 0.0), c + vec2(1.0 * dir, y)], s);
+            }
+            if clicked && enabled {
+                let (from, to) = if k == 0 { (&mut self.back, &mut self.forward) } else { (&mut self.forward, &mut self.back) };
+                if let Some(p) = from.pop() {
+                    to.push(std::mem::replace(&mut self.page, p));
+                }
             }
         }
-        if matches!(self.page, Metrics | Tuning) {
-            let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 52.0), Sense::hover());
+        let mut x = r.left() + 168.0;
+        let page = self.page;
+        for (to, label, active) in [
+            (Home, "Inicio", page == Home),
+            (Graphics, "Juegos", page == Graphics),
+            (Metrics, "Rendimiento", matches!(page, Metrics | Tuning)),
+            (Smart, "Tecnologías", page == Smart),
+        ] {
+            if tab(ui, &mut x, r, label, 19.0, active) && !active {
+                self.go(to);
+            }
+        }
+        let gear = Rect::from_min_size(r.right_top() - vec2(56.0, 0.0), Vec2::splat(56.0));
+        let settings = matches!(page, System | Display);
+        let (clicked, color) = icon_button(ui, gear, "Configuración");
+        draw_gear(ui.painter(), gear.center(), if settings { TEXT } else { color });
+        if settings {
+            let u = Rect::from_min_max(gear.left_bottom() + vec2(12.0, -4.0), gear.right_bottom() - vec2(12.0, 0.0));
+            ui.painter().rect_filled(u, 0.0, RED);
+        } else if clicked {
+            self.go(System);
+        }
+        let search = Rect::from_min_size(Pos2::new(gear.left() - 186.0, r.top() + 10.0), vec2(170.0, 36.0));
+        if search.left() > x + 8.0 {
+            ui.painter().rect_stroke(search, 2.0, Stroke::new(2.0, LINE), StrokeKind::Inside);
+            let edit = egui::TextEdit::singleline(&mut self.query)
+                .hint_text(egui::RichText::new("Buscar").color(DIM))
+                .font(regular(13.0))
+                .frame(egui::Frame::NONE);
+            let area = Rect::from_min_max(search.min + vec2(14.0, 9.0), search.max - vec2(36.0, 4.0));
+            // Un hijo aparte: `put` moveria el cursor y la barra siguiente taparia esta.
+            let changed = ui.new_child(egui::UiBuilder::new().max_rect(area)).add(edit).changed();
+            let c = search.right_center() - vec2(20.0, 1.0);
+            ui.painter().circle_stroke(c, 5.5, Stroke::new(2.0, DIM));
+            ui.painter().line_segment([c + vec2(4.0, 4.0), c + vec2(9.0, 9.0)], Stroke::new(2.4, DIM));
+            if changed && !self.query.trim().is_empty() {
+                self.go(Search);
+            }
+        }
+        let sub: &[(Page, &str)] = match self.page {
+            Graphics => &[(Graphics, "Gráficos")],
+            Metrics | Tuning => &[(Metrics, "Métricas"), (Tuning, "Ajuste")],
+            System | Display => &[(System, "Sistema"), (Display, "Pantalla")],
+            _ => &[],
+        };
+        if !sub.is_empty() {
+            let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 56.0), Sense::hover());
             ui.painter().rect_filled(r, 0.0, SUBBAR);
+            ui.painter().hline(r.x_range(), r.top(), Stroke::new(2.0, Color32::from_gray(20)));
             let mut x = r.left();
-            for (page, label) in [(Metrics, "Métricas"), (Tuning, "Ajuste")] {
-                if tab(ui, &mut x, r, label, 17.0, self.page == page) {
-                    self.page = page;
+            for (to, label) in sub {
+                if tab(ui, &mut x, r, label, 17.0, self.page == *to) {
+                    self.go(*to);
                 }
             }
         }
     }
 }
 
+/// Medidor de fluidez: `BRASA_BENCH=1` recorre las paginas sin parar, escribe los tiempos y sale.
+struct Bench {
+    last: std::time::Instant,
+    gaps: Vec<f32>,
+    work: Vec<f32>,
+}
+impl Bench {
+    fn new() -> Option<Self> {
+        std::env::var_os("BRASA_BENCH").map(|_| Self { last: std::time::Instant::now(), gaps: vec![], work: vec![] })
+    }
+    fn frame(&mut self, cpu: Option<f32>) -> Page {
+        let pages = [Home, Graphics, Metrics, Tuning, Smart, System, Display];
+        self.gaps.push(self.last.elapsed().as_secs_f32() * 1000.0);
+        self.last = std::time::Instant::now();
+        self.work.extend(cpu.map(|s| s * 1000.0));
+        if self.gaps.len() == 2400 {
+            window::attach_console();
+            for (name, v) in [("Entre fotogramas", &mut self.gaps), ("Trabajo de CPU", &mut self.work)] {
+                // Los primeros incluyen el arranque y la carga de letras.
+                let mut v = v.split_off(v.len().min(120));
+                v.sort_by(f32::total_cmp);
+                let at = |q: f32| v[((v.len() - 1) as f32 * q) as usize];
+                println!("{name} (ms): mediana {:.2}, 99 % {:.2}, máximo {:.2}", at(0.5), at(0.99), at(1.0));
+            }
+            std::process::exit(0);
+        }
+        pages[self.gaps.len() / 60 % pages.len()]
+    }
+}
+
+/// Sin marco de Windows, los bordes para cambiar el tamano corren por nuestra cuenta.
+fn resize_edges(ctx: &egui::Context) {
+    let r = ctx.content_rect();
+    let (pos, pressed, maximized) =
+        ctx.input(|i| (i.pointer.hover_pos(), i.pointer.primary_pressed(), i.viewport().maximized.unwrap_or(false)));
+    let Some(p) = pos.filter(|_| !maximized) else { return };
+    let (w, e, n, s) = (p.x < r.left() + 5.0, p.x > r.right() - 5.0, p.y < r.top() + 5.0, p.y > r.bottom() - 5.0);
+    let (dir, icon) = match (n, s, w, e) {
+        (true, _, true, _) => (ResizeDirection::NorthWest, CursorIcon::ResizeNwSe),
+        (true, _, _, true) => (ResizeDirection::NorthEast, CursorIcon::ResizeNeSw),
+        (_, true, true, _) => (ResizeDirection::SouthWest, CursorIcon::ResizeNeSw),
+        (_, true, _, true) => (ResizeDirection::SouthEast, CursorIcon::ResizeNwSe),
+        (true, ..) => (ResizeDirection::North, CursorIcon::ResizeVertical),
+        (_, true, ..) => (ResizeDirection::South, CursorIcon::ResizeVertical),
+        (_, _, true, _) => (ResizeDirection::West, CursorIcon::ResizeHorizontal),
+        (_, _, _, true) => (ResizeDirection::East, CursorIcon::ResizeHorizontal),
+        _ => return,
+    };
+    ctx.set_cursor_icon(icon);
+    if pressed {
+        ctx.send_viewport_cmd(ViewportCommand::BeginResize(dir));
+    }
+}
+
+/// Fondo oscuro con un tinte rojizo en el centro.
+fn background(p: &Painter, r: Rect) {
+    let mut m = egui::Mesh::default();
+    let rows = [(0.0, [26, 23, 22], [28, 22, 21]), (0.5, [30, 22, 21], [29, 22, 22]), (1.0, [26, 22, 25], [25, 23, 26])];
+    for (y, a, b) in rows {
+        for (x, c) in [(r.left(), a), (r.right(), b)] {
+            m.colored_vertex(Pos2::new(x, r.top() + r.height() * y), Color32::from_rgb(c[0], c[1], c[2]));
+        }
+    }
+    for i in [0, 2] {
+        m.add_triangle(i, i + 1, i + 2);
+        m.add_triangle(i + 1, i + 2, i + 3);
+    }
+    p.add(Shape::mesh(m));
+}
+
 impl eframe::App for Ui {
-    fn ui(&mut self, ui: &mut egui::Ui, _: &mut eframe::Frame) {
+    fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         if window::QUIT.load(Ordering::Relaxed) {
-            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            ctx.send_viewport_cmd(ViewportCommand::Close);
         } else if ctx.input(|i| i.viewport().close_requested()) && self.tray.is_some() {
-            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            ctx.send_viewport_cmd(ViewportCommand::CancelClose);
             window::hide();
         }
-        ui.painter().rect_filled(ui.max_rect(), 0.0, BODY);
+        if let Some(b) = &mut self.bench {
+            self.page = b.frame(frame.info().cpu_usage);
+            ctx.request_repaint();
+        }
+        background(ui.painter(), ui.max_rect());
         ui.spacing_mut().item_spacing = Vec2::ZERO;
+        self.title_bar(ui);
         self.navigation(ui);
         let state = self.state.clone();
-        let mut s = state.lock().unwrap();
+        let mut s = crate::lock(&state);
         s.want_features = self.page != Metrics;
         egui::Frame::new().inner_margin(GAP).show(ui, |ui| {
             if let Some(e) = &s.error {
@@ -121,24 +314,58 @@ impl eframe::App for Ui {
                 put(ui.painter(), r.min + vec2(16.0, 48.0), e, 14.0, DIM, false);
                 return;
             }
-            egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
-                if let Some(n) = &s.notice {
-                    let r = block(ui, 44.0);
-                    ui.painter().rect_filled(Rect::from_min_size(r.min, vec2(4.0, r.height())), 0.0, RED);
-                    ui.painter().text(r.left_center() + vec2(18.0, 0.0), Align2::LEFT_CENTER, n, regular(14.0), TEXT);
-                    ui.add_space(GAP);
+            if let Some(n) = s.notice.clone() {
+                let r = block(ui, 44.0);
+                ui.painter().rect_filled(Rect::from_min_size(r.min, vec2(4.0, r.height())), 0.0, RED);
+                ui.painter().text(r.left_center() + vec2(18.0, 0.0), Align2::LEFT_CENTER, n, regular(14.0), TEXT);
+                if ui.interact(r, ui.scope_id().with("notice"), Sense::click()).clicked() {
+                    s.notice = None;
                 }
-                match self.page {
-                    Home => home(ui, &s),
-                    Metrics => metrics(ui, &s),
-                    System => system(ui, &s),
-                    Graphics => rows(ui, &mut s, |f| f.group == "Gráficos" || f.group == "Vídeo"),
-                    Tuning => rows(ui, &mut s, |f| f.group == "Ajuste de GPU"),
-                    Display => rows(ui, &mut s, |f| f.group.starts_with("Pantalla")),
-                }
+                ui.add_space(GAP);
+            }
+            if self.page == Metrics {
+                metrics_page(ui, &mut s, &mut self.shown);
+                return;
+            }
+            egui::ScrollArea::vertical().id_salt(self.page as u8).auto_shrink(false).show(ui, |ui| match self.page {
+                Home => home(ui, &s),
+                System => system(ui, &s),
+                Graphics => graphics(ui, &mut s),
+                Tuning => tuning(ui, &mut s),
+                Display => displays(ui, &mut s),
+                Smart => smart(ui, &mut s),
+                _ => search(ui, &mut s, &self.query),
             });
         });
+        if !s.requests.is_empty() {
+            self.worker.unpark();
+        }
+        drop(s);
+        resize_edges(&ctx);
     }
+}
+
+fn icon_button(ui: &egui::Ui, r: Rect, label: &str) -> (bool, Color32) {
+    let resp = ui.interact(r, ui.scope_id().with(("icon", label)), Sense::click());
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, label));
+    if resp.hovered() || resp.has_focus() {
+        ui.painter().rect_filled(r, 0.0, if label == "Cerrar" { RED } else { HOVER });
+        return (resp.clicked(), TEXT);
+    }
+    (resp.clicked(), Color32::from_gray(170))
+}
+fn draw_gear(p: &Painter, c: Pos2, color: Color32) {
+    for k in 0..4 {
+        let a = std::f32::consts::FRAC_PI_4 * k as f32;
+        let d = vec2(a.cos(), a.sin()) * 11.0;
+        p.line_segment([c - d, c + d], Stroke::new(5.0, color));
+    }
+    p.circle_filled(c, 8.5, color);
+    p.circle_filled(c, 3.6, BAR);
+}
+fn chevron(p: &Painter, c: Pos2, down: bool, color: Color32) {
+    let q = if down { [vec2(-5.0, -3.0), vec2(0.0, 3.0), vec2(5.0, -3.0)] } else { [vec2(-3.0, -5.0), vec2(3.0, 0.0), vec2(-3.0, 5.0)] };
+    p.add(Shape::line(q.iter().map(|d| c + *d).collect(), Stroke::new(2.0, color)));
 }
 
 fn regular(size: f32) -> FontId {
@@ -159,7 +386,7 @@ fn clipped(ui: &egui::Ui, at: Pos2, width: f32, text: &str, size: f32, color: Co
 }
 fn block(ui: &mut egui::Ui, h: f32) -> Rect {
     let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), h), Sense::hover());
-    ui.painter().rect_filled(r, 4.0, CARD);
+    ui.painter().rect_filled(r, 3.0, CARD);
     r
 }
 
@@ -171,7 +398,7 @@ fn tab(ui: &mut egui::Ui, x: &mut f32, bar: Rect, label: &str, size: f32, active
     let resp = ui.interact(r, ui.scope_id().with(("tab", label)), Sense::click());
     resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, active, label));
     if resp.hovered() || resp.has_focus() {
-        ui.painter().rect_filled(r, 0.0, Color32::from_gray(54));
+        ui.painter().rect_filled(r, 0.0, HOVER);
     }
     ui.painter().text(r.center(), Align2::CENTER_CENTER, label, font, if active || resp.hovered() { TEXT } else { DIM });
     if active {
@@ -179,23 +406,6 @@ fn tab(ui: &mut egui::Ui, x: &mut f32, bar: Rect, label: &str, size: f32, active
         ui.painter().rect_filled(line, 0.0, RED);
     }
     resp.clicked()
-}
-
-/// Reparte el ancho en columnas iguales.
-fn columns(ui: &mut egui::Ui, min: f32, max: usize, mut add: impl FnMut(&mut egui::Ui, usize, usize)) {
-    let n = ((ui.available_width() / min) as usize).clamp(1, max);
-    let w = (ui.available_width() - GAP * (n - 1) as f32) / n as f32;
-    ui.horizontal_top(|ui| {
-        for i in 0..n {
-            if i > 0 {
-                ui.add_space(GAP);
-            }
-            ui.vertical(|ui| {
-                ui.set_width(w);
-                add(ui, i, n);
-            });
-        }
-    });
 }
 
 struct Metric {
@@ -206,54 +416,6 @@ struct Metric {
 }
 const fn metric(name: &'static str, unit: &'static str, max: f32, read: fn(&Metrics) -> Option<f64>) -> Metric {
     Metric { name, unit, max, read }
-}
-
-fn metrics(ui: &mut egui::Ui, s: &State) {
-    let vram = s.info.vram_mb.max(1) as f32;
-    let groups: [(&str, &str, Color32, Vec<Metric>); 5] = [
-        (
-            "GPU",
-            &s.info.name,
-            RED,
-            vec![
-                metric("Utilización", "%", 100.0, |m| m.usage),
-                metric("Velocidad del reloj", "MHz", 2900.0, |m| m.clock.map(f64::from)),
-                metric("Consumo de energía", "W", 150.0, |m| m.power),
-                metric("Temperatura", "°C", 110.0, |m| m.temp),
-                metric("Punto caliente", "°C", 110.0, |m| m.hotspot),
-                metric("Ventilador", "RPM", 3500.0, |m| m.fan.map(f64::from)),
-                metric("Voltaje", "mV", 1200.0, |m| m.voltage.map(f64::from)),
-            ],
-        ),
-        ("FPS", "", RED, vec![metric("Tasa de cuadros", "FPS", 165.0, |m| m.fps.map(f64::from))]),
-        (
-            "Memoria de la GPU",
-            &s.info.vram_type,
-            BLUE,
-            vec![
-                metric("Utilización", "MB", vram, |m| m.vram_used.map(f64::from)),
-                metric("Velocidad del reloj", "MHz", 2000.0, |m| m.vram_clock.map(f64::from)),
-            ],
-        ),
-        ("CPU", "", GREEN, vec![metric("Utilización", "%", 100.0, |m| m.cpu)]),
-        ("Memoria del sistema", "", GREEN, vec![metric("Utilización", "MB", 16384.0, |m| m.ram_mb.map(f64::from))]),
-    ];
-    columns(ui, 420.0, 2, |ui, i, n| {
-        for (g, (title, sub, color, list)) in groups.iter().enumerate() {
-            if n == 2 && (g > 0) as usize != i {
-                continue;
-            }
-            let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 48.0), Sense::hover());
-            ui.painter().rect_filled(r, CornerRadius { nw: 4, ne: 4, sw: 0, se: 0 }, CELL);
-            let t = ui.painter().text(r.left_center() + vec2(16.0, 0.0), Align2::LEFT_CENTER, title, semibold(14.0), TEXT);
-            ui.painter().text(Pos2::new(t.right() + 16.0, r.center().y), Align2::LEFT_CENTER, sub, semibold(14.0), DIM);
-            for m in list {
-                ui.add_space(2.0);
-                metric_row(ui, s, m, *color);
-            }
-            ui.add_space(GAP);
-        }
-    });
 }
 
 fn metric_row(ui: &mut egui::Ui, s: &State, m: &Metric, color: Color32) {
@@ -282,7 +444,7 @@ fn gauge(p: &Painter, c: Pos2, radius: f32, part: f32, color: Color32) {
             })
             .collect()
     };
-    p.add(Shape::line(arc(1.0), Stroke::new(4.0, Color32::from_gray(66))));
+    p.add(Shape::line(arc(1.0), Stroke::new(4.0, Color32::from_gray(62))));
     if part > 0.005 {
         p.add(Shape::line(arc(part.min(1.0)), Stroke::new(4.0, color)));
     }
@@ -325,6 +487,13 @@ fn describe(name: &str) -> &'static str {
         "Filtrado anisótropo" => "Mejora las texturas vistas en ángulo",
         "Teselación" => "Nivel de detalle de la geometría",
         "FSR forzado por el driver" => "Usa una versión más reciente de FSR en juegos compatibles",
+        "HDCP" => "Protección de contenido en vídeo comercial",
+        "Vari-Bright" => "Ajusta el brillo para ahorrar batería",
+        "Escalado por GPU" => "La gráfica adapta la imagen al monitor",
+        "Escalado por enteros" => "Amplía sin suavizar los píxeles",
+        "Nitidez en el escritorio" => "Realza también el escritorio y las aplicaciones",
+        "Escalado de vídeo" => "Mejora vídeos de baja resolución",
+        "Superresolución de vídeo" => "Reduce artefactos en vídeos comprimidos",
         "FreeSync" => "Refresco variable del monitor",
         "Superresolución virtual (VSR)" => "Dibuja por encima de la resolución nativa",
         "Smart Access Memory" => "La CPU accede a toda la memoria de vídeo",
@@ -334,133 +503,587 @@ fn describe(name: &str) -> &'static str {
     }
 }
 
-fn rows(ui: &mut egui::Ui, s: &mut State, keep: impl Fn(&Feature) -> bool) {
-    let list: Vec<Feature> = s.features.iter().filter(|f| keep(f)).cloned().collect();
-    let mut start = 0;
-    while start < list.len() {
-        let end = start + list[start..].iter().take_while(|f| f.group == list[start].group).count();
-        let group = &list[start..end];
-        let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 40.0), Sense::hover());
-        put(ui.painter(), r.min + vec2(0.0, 4.0), &group[0].group, 17.0, Color32::from_gray(180), true);
-        columns(ui, 520.0, 2, |ui, i, n| {
-            for f in group.iter().skip(i).step_by(n) {
-                if let Some(on) = feature_row(ui, f) {
-                    s.requests.push((f.name, on));
-                }
-                ui.add_space(GAP);
-            }
-        });
-        start = end;
-    }
-}
-
-fn feature_row(ui: &mut egui::Ui, f: &Feature) -> Option<bool> {
-    let r = block(ui, 56.0);
-    let left = Rect::from_min_size(r.min, vec2(r.width() / 2.0, r.height()));
-    ui.painter().rect_filled(left, CornerRadius { nw: 4, sw: 4, ne: 0, se: 0 }, CELL);
-    let title = if f.supported { TEXT } else { DIM };
-    let about = describe(f.name);
-    let y = if about.is_empty() { 19.0 } else { 9.0 };
-    clipped(ui, left.min + vec2(16.0, y), left.width() - 28.0, f.name, 14.0, title);
-    clipped(ui, left.min + vec2(16.0, 32.0), left.width() - 28.0, about, 11.5, DIM);
-    let status = if f.detail.is_empty() {
-        f.status().to_string()
-    } else if f.enabled.is_some() {
-        format!("{} · {}", f.status(), f.detail)
-    } else {
-        f.detail.clone()
-    };
-    let room = r.width() / 2.0 - if f.enabled.is_some() { 80.0 } else { 28.0 };
-    clipped(ui, Pos2::new(left.right() + 16.0, r.top() + 18.0), room, &status, 14.0, DIM);
-    let on = f.enabled.filter(|_| f.supported)?;
-    let sw = Rect::from_center_size(Pos2::new(r.right() - 32.0, r.center().y), vec2(32.0, 14.0));
-    let mut clicked = false;
-    if f.writable() {
-        let resp = ui.interact(sw.expand(8.0), ui.scope_id().with(("switch", f.name)), Sense::click());
-        resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::CheckBox, true, on, f.name));
-        clicked = resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked();
-    }
-    // Los que aun no se pueden cambiar desde aqui se ven atenuados.
-    let fade = if f.writable() { 1.0 } else { 0.4 };
-    ui.painter().rect_filled(sw.shrink2(vec2(0.0, 1.0)), 6.0, if on { RED } else { Color32::from_gray(118) }.gamma_multiply(fade));
-    let knob = Pos2::new(if on { sw.right() - 7.0 } else { sw.left() + 7.0 }, sw.center().y);
-    ui.painter().circle_filled(knob, 8.0, Color32::WHITE.gamma_multiply(fade.max(0.55)));
-    clicked.then_some(!on)
-}
-
-fn titled(ui: &mut egui::Ui, title: &str, h: f32) -> Rect {
-    let r = block(ui, h);
-    let head = Rect::from_min_size(r.min, vec2(r.width(), 32.0));
-    ui.painter().rect_filled(head, CornerRadius { nw: 4, ne: 4, sw: 0, se: 0 }, Color32::BLACK);
-    ui.painter().text(head.left_center() + vec2(16.0, 0.0), Align2::LEFT_CENTER, title, semibold(12.0), TEXT);
-    Rect::from_min_max(head.left_bottom(), r.max)
-}
 fn fact(ui: &egui::Ui, center: Pos2, label: &str, value: &str, note: &str) {
     let p = ui.painter();
     p.text(center - vec2(0.0, 22.0), Align2::CENTER_CENTER, label, regular(13.0), DIM);
-    p.text(center, Align2::CENTER_CENTER, value, regular(17.0), TEXT);
+    p.text(center, Align2::CENTER_CENTER, value, regular(16.0), TEXT);
     p.text(center + vec2(0.0, 21.0), Align2::CENTER_CENTER, note, regular(12.0), DIM);
+}
+
+/// Fila de ajuste: nombre y descripcion a la izquierda, estado e interruptor a la derecha.
+fn feature_row(ui: &mut egui::Ui, f: &Feature, first: bool, last: bool) -> Option<bool> {
+    let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 56.0), Sense::hover());
+    let (t, b) = (if first { 3 } else { 0 }, if last { 3 } else { 0 });
+    let split = r.left() + (r.width() / 2.0).round();
+    let left = Rect::from_min_max(r.min, Pos2::new(split - 1.0, r.bottom()));
+    let right = Rect::from_min_max(Pos2::new(split + 1.0, r.top()), r.max);
+    ui.painter().rect_filled(r, CornerRadius { nw: t, ne: t, sw: b, se: b }, Color32::from_gray(24));
+    ui.painter().rect_filled(left, CornerRadius { nw: t, sw: b, ne: 0, se: 0 }, CELL);
+    ui.painter().rect_filled(right, CornerRadius { ne: t, se: b, nw: 0, sw: 0 }, CARD);
+    let about = describe(f.name);
+    let y = if about.is_empty() { 28.0 } else { 19.0 };
+    let title = if f.supported { TEXT } else { Color32::from_gray(190) };
+    let name = ui.painter().text(left.min + vec2(16.0, y), Align2::LEFT_CENTER, f.name, regular(14.0), title);
+    if !about.is_empty() {
+        clipped(ui, left.min + vec2(16.0, 34.0), left.width() - 28.0, about, 12.0, DIM);
+        let c = Pos2::new(name.right() + 20.0, name.center().y + 1.5);
+        if c.x < left.right() - 14.0 {
+            ui.painter().circle_stroke(c, 8.0, Stroke::new(1.6, DIM));
+            ui.painter().text(c, Align2::CENTER_CENTER, "?", semibold(12.0), DIM);
+            let id = ui.scope_id().with(("help", &f.group, f.name));
+            ui.interact(Rect::from_center_size(c, Vec2::splat(18.0)), id, Sense::hover()).on_hover_text(about);
+        }
+    }
+    let status = match (f.supported, f.enabled, f.detail.is_empty()) {
+        (false, ..) => "No compatible".into(),
+        (_, _, true) => f.status().to_string(),
+        (_, Some(_), _) => format!("{} · {}", f.status(), f.detail),
+        _ => f.detail.clone(),
+    };
+    let room = right.width() - if f.enabled.is_some() { 72.0 } else { 28.0 };
+    clipped(ui, Pos2::new(right.left() + 16.0, r.top() + 18.0), room, &status, 14.0, DIM);
+    let on = f.enabled.filter(|_| f.writable())?;
+    let sw = Rect::from_center_size(Pos2::new(r.right() - 32.0, r.center().y), vec2(32.0, 12.0));
+    let resp = ui.interact(sw.expand(8.0), ui.scope_id().with(("switch", &f.group, f.name)), Sense::click());
+    resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::CheckBox, true, on, f.name));
+    ui.painter().rect_filled(sw, 6.0, if on { RED } else { Color32::from_gray(128) });
+    let knob = Pos2::new(if on { sw.right() - 8.0 } else { sw.left() + 8.0 }, sw.center().y);
+    if resp.hovered() || resp.has_focus() {
+        ui.painter().circle_filled(knob, 12.0, Color32::from_white_alpha(28));
+    }
+    ui.painter().circle_filled(knob, 8.0, Color32::WHITE);
+    resp.on_hover_cursor(CursorIcon::PointingHand).clicked().then_some(!on)
+}
+
+/// Bloques de filas; las que van juntas comparten bloque, como el escalado o el color.
+fn blocks(ui: &mut egui::Ui, s: &mut State, group: &str, names: &[&[&str]]) {
+    ui.scope(|ui| {
+        ui.set_max_width(COLUMN.min(ui.available_width()));
+        for block in names {
+            let list: Vec<Feature> =
+                block.iter().filter_map(|n| s.features.iter().find(|f| f.group == group && f.name == *n).cloned()).collect();
+            for (i, f) in list.iter().enumerate() {
+                if i > 0 {
+                    ui.add_space(2.0);
+                }
+                if let Some(on) = feature_row(ui, f, i == 0, i + 1 == list.len()) {
+                    s.requests.push((f.group.clone(), f.name, on));
+                    // Respuesta inmediata; el driver confirma o corrige enseguida.
+                    if let Some(own) = s.features.iter_mut().find(|o| o.group == f.group && o.name == f.name) {
+                        own.enabled = Some(on);
+                    }
+                }
+            }
+            if !list.is_empty() {
+                ui.add_space(GAP);
+            }
+        }
+    });
+}
+fn heading(ui: &mut egui::Ui, text: &str) {
+    let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 62.0), Sense::hover());
+    ui.painter().text(r.left_top() + vec2(0.0, 30.0), Align2::LEFT_CENTER, text, semibold(17.0), DIM);
+}
+fn gpu_label(ui: &mut egui::Ui, s: &State) {
+    let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 36.0), Sense::hover());
+    ui.painter().text(r.left_center(), Align2::LEFT_CENTER, &s.info.name, regular(14.0), TEXT);
+}
+/// Dos columnas si caben; si no, una debajo de otra.
+fn pair(ui: &mut egui::Ui, s: &mut State, mut add: impl FnMut(&mut egui::Ui, &mut State, usize)) {
+    let gap = 32.0;
+    if ui.available_width() < 1000.0 {
+        add(ui, s, 0);
+        add(ui, s, 1);
+        return;
+    }
+    let w = (ui.available_width() - gap) / 2.0;
+    ui.horizontal_top(|ui| {
+        for i in 0..2 {
+            ui.vertical(|ui| {
+                ui.set_width(w);
+                add(ui, s, i);
+            });
+            if i == 0 {
+                ui.add_space(gap);
+            }
+        }
+    });
+}
+
+fn graphics(ui: &mut egui::Ui, s: &mut State) {
+    gpu_label(ui, s);
+    pair(ui, s, |ui, s, i| {
+        if i == 0 {
+            heading(ui, "Opciones de gráficos");
+            blocks(ui, s, "Gráficos", &[
+                &["Super Resolution (RSR)"], &["Fluid Motion Frames (AFMF)"], &["FSR forzado por el driver"], &["Anti-Lag"],
+                &["Boost"], &["Chill"], &["Nitidez de imagen (RIS)"], &["Enhanced Sync"], &["Sincronización vertical"],
+            ]);
+        } else {
+            heading(ui, "Avanzado");
+            blocks(ui, s, "Gráficos", &[
+                &["Límite de FPS (FRTC)"], &["Antialiasing", "Antialiasing morfológico"], &["Filtrado anisótropo"],
+                &["Teselación"], &["Nitidez en el escritorio"], &["Borrar caché de sombreadores"],
+            ]);
+        }
+    });
+}
+fn displays(ui: &mut egui::Ui, s: &mut State) {
+    let mut groups: Vec<String> = vec![];
+    for f in &s.features {
+        if f.group.starts_with("Pantalla") && !groups.contains(&f.group) {
+            groups.push(f.group.clone());
+        }
+    }
+    for g in groups {
+        let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 36.0), Sense::hover());
+        ui.painter().text(r.left_center(), Align2::LEFT_CENTER, &g, regular(14.0), TEXT);
+        pair(ui, s, |ui, s, i| {
+            if i == 0 {
+                heading(ui, "Opciones de pantalla");
+                blocks(ui, s, &g, &[
+                    &["FreeSync"], &["Superresolución virtual (VSR)"],
+                    &["Escalado por GPU", "Modo de escalado", "Escalado por enteros"],
+                    &["Profundidad de color", "Formato de píxel"],
+                ]);
+            } else {
+                heading(ui, "Color y resolución");
+                blocks(ui, s, &g, &[&["Color personalizado"], &["Resoluciones personalizadas"], &["HDCP"], &["Vari-Bright"]]);
+            }
+        });
+    }
+}
+fn smart(ui: &mut egui::Ui, s: &mut State) {
+    heading(ui, "Tecnologías");
+    blocks(ui, s, "Ajuste de GPU", &[&["Smart Access Memory"]]);
+    blocks(ui, s, "Vídeo", &[&["Escalado de vídeo"], &["Superresolución de vídeo"]]);
+}
+fn search(ui: &mut egui::Ui, s: &mut State, query: &str) {
+    heading(ui, &format!("Resultados de «{}»", query.trim()));
+    let q = query.trim().to_lowercase();
+    let hits: Vec<(String, &'static str)> = s
+        .features
+        .iter()
+        .filter(|f| f.name.to_lowercase().contains(&q) || describe(f.name).to_lowercase().contains(&q))
+        .map(|f| (f.group.clone(), f.name))
+        .collect();
+    if hits.is_empty() {
+        put(ui.painter(), ui.cursor().min, "Nada coincide con la búsqueda.", 14.0, DIM, false);
+    }
+    for (group, name) in hits {
+        blocks(ui, s, &group, &[&[name]]);
+    }
+}
+
+fn tuning(ui: &mut egui::Ui, s: &mut State) {
+    let m = s.history.back().copied().unwrap_or_default();
+    let factory = s.features.iter().find(|f| f.name == "Valores de fábrica").map(|f| f.detail == "Sin modificar");
+    let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 50.0), Sense::hover());
+    let t = ui.painter().text(r.left_center() + vec2(8.0, -4.0), Align2::LEFT_CENTER, "GPU", regular(17.0), TEXT);
+    ui.painter().text(t.right_center() + vec2(28.0, 0.0), Align2::LEFT_CENTER, &s.info.name, regular(17.0), DIM);
+    let w = ui.available_width();
+    let (r, _) = ui.allocate_exact_size(vec2(w, 48.0), Sense::hover());
+    ui.painter().rect_filled(r, CornerRadius { nw: 3, ne: 3, sw: 0, se: 0 }, CELL);
+    ui.painter().text(r.left_center() + vec2(16.0, 0.0), Align2::LEFT_CENTER, "Control de ajuste", semibold(14.0), TEXT);
+    ui.add_space(2.0);
+    let (r, _) = ui.allocate_exact_size(vec2(w, 104.0), Sense::hover());
+    ui.painter().rect_filled(r, 0.0, CELL);
+    put(ui.painter(), r.min + vec2(16.0, 17.0), "Estado actual", 12.0, DIM, false);
+    for (k, (label, on)) in [("Predeterminado", factory == Some(true)), ("Personalizado", factory == Some(false))].into_iter().enumerate() {
+        let b = Rect::from_min_size(r.min + vec2(16.0 + 204.0 * k as f32, 48.0), vec2(198.0, 40.0));
+        if on {
+            ui.painter().rect_filled(b, 3.0, RED);
+            let c = b.right_center() - vec2(20.0, 0.0);
+            let tick = vec![c + vec2(-6.0, 0.0), c + vec2(-2.0, 4.0), c + vec2(6.0, -5.0)];
+            ui.painter().add(Shape::line(tick, Stroke::new(2.0, TEXT)));
+        } else {
+            ui.painter().rect_stroke(b, 3.0, Stroke::new(2.0, LINE), StrokeKind::Inside);
+        }
+        ui.painter().text(b.left_center() + vec2(16.0, 0.0), Align2::LEFT_CENTER, label, regular(14.0), if on { TEXT } else { DIM });
+    }
+    let meters = [
+        ("Velocidad del reloj de GPU", m.clock.map(f64::from), "MHz", 2900.0, RED),
+        ("Velocidad de reloj de VRAM", m.vram_clock.map(f64::from), "MHz", 1900.0, YELLOW),
+        ("Voltaje", m.voltage.map(f64::from), "mV", 1150.0, RED),
+        ("Consumo de energía", m.power, "W", 150.0, RED),
+        ("Velocidad del ventilador", m.fan.map(f64::from), "RPM", 3500.0, RED),
+        ("Temperatura de GPU", m.temp, "°C", 110.0, RED),
+        ("Punto caliente", m.hotspot, "°C", 110.0, RED),
+        ("Utilización", m.usage, "%", 100.0, RED),
+    ];
+    let cols = if w > 900.0 { 4 } else { 2 };
+    for row in meters.chunks(cols) {
+        ui.add_space(2.0);
+        let (r, _) = ui.allocate_exact_size(vec2(w, 82.0), Sense::hover());
+        for (k, (label, v, unit, max, color)) in row.iter().enumerate() {
+            let cw = w / cols as f32;
+            let c = Rect::from_min_size(r.min + vec2(cw * k as f32, 0.0), vec2(cw - if k + 1 < cols { 2.0 } else { 0.0 }, 82.0));
+            ui.painter().rect_filled(c, 0.0, CARD);
+            put(ui.painter(), c.min + vec2(16.0, 10.0), label, 14.0, DIM, false);
+            gauge(ui.painter(), c.min + vec2(32.0, 54.0), 15.0, v.unwrap_or(0.0) as f32 / max, *color);
+            let text = v.map_or("N/D".into(), |v| format!("{v:.0}"));
+            let t = ui.painter().text(c.min + vec2(57.0, 55.0), Align2::LEFT_CENTER, text, regular(27.0), TEXT);
+            ui.painter().text(Pos2::new(t.right() + 7.0, c.top() + 55.0), Align2::LEFT_CENTER, unit, regular(17.0), Color32::from_gray(98));
+        }
+    }
+    ui.add_space(GAP);
+    pair(ui, s, |ui, s, i| {
+        let left: &[&[&str]] = &[&["Frecuencia y voltaje"], &["Memoria de vídeo"], &["Smart Access Memory"]];
+        let right: &[&[&str]] = &[&["Curva de ventilador"], &["Límite de potencia"], &["Ajuste automático", "Perfiles predefinidos"]];
+        blocks(ui, s, "Ajuste de GPU", if i == 0 { left } else { right });
+    });
+}
+
+fn metrics_page(ui: &mut egui::Ui, s: &mut State, shown: &mut [bool; 5]) {
+    let full = ui.available_rect_before_wrap();
+    let side = if full.width() > 1050.0 { 380.0 } else { 0.0 };
+    let main = Rect::from_min_max(full.min, Pos2::new(full.right() - if side > 0.0 { side + GAP } else { 0.0 }, full.bottom()));
+    ui.scope_builder(egui::UiBuilder::new().max_rect(main), |ui| {
+        egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| metrics(ui, s, shown));
+    });
+    if side > 0.0 {
+        let r = Rect::from_min_max(Pos2::new(full.right() - side, full.top()), full.max);
+        ui.scope_builder(egui::UiBuilder::new().max_rect(r), |ui| tracking(ui, s, shown));
+    }
+}
+
+fn metrics(ui: &mut egui::Ui, s: &State, shown: &[bool; 5]) {
+    let (vram, ram) = (s.info.vram_mb.max(1) as f32, s.info.ram_mb.max(1) as f32);
+    let groups: [(&str, Color32, Vec<Metric>); 5] = [
+        ("", RED, vec![metric("Tasa de cuadros", "FPS", 165.0, |m| m.fps.map(f64::from))]),
+        (
+            &s.info.name,
+            RED,
+            vec![
+                metric("Utilización", "%", 100.0, |m| m.usage),
+                metric("Velocidad del reloj", "MHz", 2900.0, |m| m.clock.map(f64::from)),
+                metric("Consumo de energía", "W", 150.0, |m| m.power),
+                metric("Temperatura", "°C", 110.0, |m| m.temp),
+                metric("Punto caliente", "°C", 110.0, |m| m.hotspot),
+                metric("Ventilador", "RPM", 3500.0, |m| m.fan.map(f64::from)),
+                metric("Voltaje", "mV", 1200.0, |m| m.voltage.map(f64::from)),
+            ],
+        ),
+        (
+            &s.info.vram_type,
+            YELLOW,
+            vec![
+                metric("Utilización", "MB", vram, |m| m.vram_used.map(f64::from)),
+                metric("Velocidad del reloj", "MHz", 2000.0, |m| m.vram_clock.map(f64::from)),
+            ],
+        ),
+        (&s.info.cpu, GREEN, vec![metric("Utilización", "%", 100.0, |m| m.cpu)]),
+        ("", GREEN, vec![metric("Utilización", "MB", ram, |m| m.ram_mb.map(f64::from))]),
+    ];
+    let two = ui.available_width() > 860.0;
+    let w = if two { (ui.available_width() - GAP) / 2.0 } else { ui.available_width() };
+    ui.horizontal_top(|ui| {
+        for col in 0..if two { 2 } else { 1 } {
+            if col > 0 {
+                ui.add_space(GAP);
+            }
+            ui.vertical(|ui| {
+                ui.set_width(w);
+                for (g, (sub, color, list)) in groups.iter().enumerate() {
+                    if !shown[g] || (two && (g > 1) as usize != col) {
+                        continue;
+                    }
+                    let (r, _) = ui.allocate_exact_size(vec2(w, 48.0), Sense::hover());
+                    ui.painter().rect_filled(r, CornerRadius { nw: 3, ne: 3, sw: 0, se: 0 }, CELL);
+                    let at = r.left_center() + vec2(16.0, 0.0);
+                    let t = ui.painter().text(at, Align2::LEFT_CENTER, GROUPS[g], semibold(14.0), TEXT);
+                    let at = Pos2::new(t.right() + 16.0, r.center().y);
+                    ui.painter().text(at, Align2::LEFT_CENTER, sub, semibold(14.0), DIM);
+                    for m in list {
+                        ui.add_space(2.0);
+                        metric_row(ui, s, m, *color);
+                    }
+                    ui.add_space(GAP);
+                }
+            });
+        }
+    });
+}
+
+fn start_log(home: &std::path::Path) -> std::io::Result<(Arc<std::fs::File>, std::path::PathBuf)> {
+    let dir = home.join("Documents").join("Brasa");
+    std::fs::create_dir_all(&dir)?;
+    let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+    let path = dir.join(format!("metricas-{secs}.csv"));
+    let mut file = std::fs::File::create_new(&path)?;
+    writeln!(file, "{CSV_HEADER}")?;
+    Ok((Arc::new(file), path))
+}
+
+fn tracking(ui: &mut egui::Ui, s: &mut State, shown: &mut [bool; 5]) {
+    let full = ui.max_rect();
+    let p = ui.painter().clone();
+    p.rect_filled(full, 3.0, CARD);
+    let head = Rect::from_min_size(full.min, vec2(full.width(), 54.0));
+    p.rect_filled(head, CornerRadius { nw: 3, ne: 3, sw: 0, se: 0 }, CELL);
+    p.text(head.center(), Align2::CENTER_CENTER, "Seguimiento", semibold(17.0), TEXT);
+    p.rect_filled(Rect::from_min_max(head.left_bottom() - vec2(0.0, 4.0), head.right_bottom()), 0.0, RED);
+    let b = Rect::from_min_size(head.left_bottom() + vec2(16.0, 10.0), vec2(full.width() - 32.0, 40.0));
+    let label = if s.log.is_some() { "Detener registro" } else { "Comenzar a registrar" };
+    let resp = ui.interact(b, ui.scope_id().with("log"), Sense::click()).on_hover_cursor(CursorIcon::PointingHand);
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, label));
+    p.rect_filled(b, 3.0, if resp.hovered() { Color32::from_rgb(240, 20, 68) } else { RED });
+    p.text(b.center(), Align2::CENTER_CENTER, label, regular(14.0), TEXT);
+    if resp.clicked() {
+        s.notice = Some(match s.log.take() {
+            Some((_, path)) => format!("Registro guardado en {}", path.display()),
+            None => match start_log(std::path::Path::new(&std::env::var_os("USERPROFILE").unwrap_or_default())) {
+                Ok(l) => {
+                    let n = format!("Registrando en {}", l.1.display());
+                    s.log = Some(l);
+                    n
+                }
+                Err(e) => format!("No se pudo empezar el registro: {e}"),
+            },
+        });
+    }
+    let row = |k: usize| Rect::from_min_size(b.left_bottom() + vec2(-16.0, 12.0 + 58.0 * k as f32), vec2(full.width(), 56.0));
+    let r = row(0);
+    p.rect_filled(r, 0.0, CELL);
+    put(&p, r.min + vec2(16.0, 9.0), "Intervalo de muestreo (s)", 14.0, TEXT, false);
+    put(&p, r.min + vec2(16.0, 32.0), "Métricas del hardware", 12.0, DIM, false);
+    let track = Rect::from_center_size(Pos2::new(r.right() - 116.0, r.center().y), vec2(96.0, 4.0));
+    let resp = ui.interact(track.expand2(vec2(8.0, 14.0)), ui.scope_id().with("interval"), Sense::click_and_drag());
+    let (lo, hi) = (0.5, 5.0);
+    if let Some(q) = resp.interact_pointer_pos() {
+        s.interval = ((lo + (hi - lo) * ((q.x - track.left()) / track.width()).clamp(0.0, 1.0)) * 2.0).round() / 2.0;
+    }
+    let now = if s.interval > 0.0 { s.interval } else { 1.0 };
+    resp.widget_info(|| egui::WidgetInfo::slider(true, now as f64, "Intervalo de muestreo"));
+    let x = track.left() + track.width() * (now - lo) / (hi - lo);
+    p.rect_filled(track, 2.0, LINE);
+    p.rect_filled(Rect::from_min_max(track.min, Pos2::new(x, track.bottom())), 2.0, RED);
+    p.rect_filled(Rect::from_center_size(Pos2::new(x, track.center().y), vec2(11.0, 20.0)), 2.0, Color32::WHITE);
+    let v = Rect::from_center_size(Pos2::new(r.right() - 34.0, r.center().y), vec2(44.0, 28.0));
+    p.rect_stroke(v, 2.0, Stroke::new(2.0, LINE), StrokeKind::Inside);
+    p.text(v.center(), Align2::CENTER_CENTER, format!("{now}"), regular(13.0), DIM);
+    for (k, on) in shown.iter_mut().enumerate() {
+        let r = row(k + 1);
+        if r.bottom() > full.bottom() {
+            break;
+        }
+        let resp = ui.interact(r, ui.scope_id().with(("eye", k)), Sense::click()).on_hover_cursor(CursorIcon::PointingHand);
+        resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::CheckBox, true, *on, GROUPS[k]));
+        p.rect_filled(r, 0.0, if resp.hovered() { HOVER } else { CELL });
+        chevron(&p, r.left_center() + vec2(20.0, 0.0), *on, TEXT);
+        p.text(r.left_center() + vec2(44.0, 0.0), Align2::LEFT_CENTER, GROUPS[k], regular(14.0), TEXT);
+        eye(&p, r.right_center() - vec2(32.0, 0.0), *on);
+        if resp.clicked() {
+            *on = !*on;
+        }
+    }
+}
+fn eye(p: &Painter, c: Pos2, on: bool) {
+    let color = if on { RED } else { DIM };
+    let lid = |sign: f32| -> Vec<Pos2> {
+        (0..=16).map(|i| i as f32 / 16.0).map(|t| c + vec2(-10.0 + 20.0 * t, sign * 6.5 * (std::f32::consts::PI * t).sin())).collect()
+    };
+    p.add(Shape::line(lid(1.0), Stroke::new(2.0, color)));
+    p.add(Shape::line(lid(-1.0), Stroke::new(2.0, color)));
+    p.circle_filled(c, 3.4, color);
+    if !on {
+        p.line_segment([c - vec2(8.0, 8.0), c + vec2(8.0, 8.0)], Stroke::new(2.0, color));
+    }
 }
 
 fn home(ui: &mut egui::Ui, s: &State) {
     let now = s.history.back().copied().unwrap_or_default();
     let active: Vec<&Feature> = s.features.iter().filter(|f| f.supported && f.enabled == Some(true)).collect();
-    columns(ui, 320.0, 3, |ui, i, n| {
-        if i == 0 {
-            let r = titled(ui, "TU GRÁFICA", 180.0);
-            let gb = format!("{:.0} GB {}", s.info.vram_mb as f32 / 1024.0, s.info.vram_type);
-            fact(ui, r.center(), "GPU", &s.info.name, &gb);
-            ui.add_space(GAP);
-        }
-        if i == 1 % n {
-            let r = titled(ui, "ESTADO", 180.0);
-            let items = [
-                ("Uso", now.usage, "%", 100.0),
-                ("Temperatura", now.temp, "°C", 110.0),
-                ("Consumo", now.power, "W", 150.0),
-            ];
-            for (k, (label, v, unit, max)) in items.into_iter().enumerate() {
-                let c = Pos2::new(r.left() + r.width() * (k as f32 + 0.5) / 3.0, r.center().y - 10.0);
-                gauge(ui.painter(), c, 32.0, v.unwrap_or(0.0) as f32 / max, RED);
-                let t = v.map_or("N/D".into(), |v| format!("{v:.0}{unit}"));
-                ui.painter().text(c, Align2::CENTER_CENTER, t, regular(16.0), TEXT);
-                ui.painter().text(c + vec2(0.0, 48.0), Align2::CENTER_CENTER, label, regular(12.5), DIM);
-            }
-            ui.add_space(GAP);
-        }
-        if i == 2 % n {
-            let r = titled(ui, "CONTROLADOR", 180.0);
-            fact(ui, r.center(), "Versión instalada", &s.info.software, &format!("ADLX {}", s.info.adlx));
-            ui.add_space(GAP);
-        }
-    });
-    let r = titled(ui, "FUNCIONES ACTIVAS", 56.0 + 28.0 * active.len().max(1) as f32);
+    let w = ui.available_width();
+    let side = if w > 1000.0 { 332.0 } else { (w - 2.0 * GAP) / 3.0 };
+    let height = 388.0;
+    let (r, _) = ui.allocate_exact_size(vec2(w, height), Sense::hover());
+    let card = |x: f32, y: f32, w: f32, h: f32, title: &str| {
+        let r = Rect::from_min_size(r.min + vec2(x, y), vec2(w, h));
+        ui.painter().rect_filled(r, 3.0, CARD);
+        let head = Rect::from_min_size(r.min, vec2(w, 32.0));
+        ui.painter().rect_filled(head, CornerRadius { nw: 3, ne: 3, sw: 0, se: 0 }, Color32::BLACK);
+        ui.painter().text(head.left_center() + vec2(16.0, 0.0), Align2::LEFT_CENTER, title, semibold(12.0), TEXT);
+        Rect::from_min_max(head.left_bottom(), r.max)
+    };
+    let a = card(0.0, 0.0, side, height, "FUNCIONES ACTIVAS");
     if active.is_empty() {
-        put(ui.painter(), r.min + vec2(16.0, 12.0), "Ninguna", 14.0, DIM, false);
+        put(ui.painter(), a.min + vec2(16.0, 16.0), "Ninguna", 14.0, DIM, false);
     }
-    for (k, f) in active.iter().enumerate() {
-        let y = r.top() + 24.0 + 28.0 * k as f32;
-        ui.painter().circle_filled(Pos2::new(r.left() + 21.0, y), 4.0, RED);
-        ui.painter().text(Pos2::new(r.left() + 36.0, y), Align2::LEFT_CENTER, f.name, regular(14.0), TEXT);
-        ui.painter().text(Pos2::new(r.left() + 270.0, y), Align2::LEFT_CENTER, &f.group, regular(12.5), DIM);
+    for (k, f) in active.iter().take(8).enumerate() {
+        let y = a.top() + 28.0 + 40.0 * k as f32;
+        ui.painter().circle_filled(Pos2::new(a.left() + 21.0, y), 4.0, RED);
+        ui.painter().text(Pos2::new(a.left() + 36.0, y), Align2::LEFT_CENTER, f.name, regular(14.0), TEXT);
     }
+    let mid = w - 2.0 * (side + GAP);
+    let m = card(side + GAP, 0.0, mid, height, "RENDIMIENTO");
+    let items = [
+        ("Utilización", now.usage, "%", 100.0, RED),
+        ("Temperatura", now.temp, "°C", 110.0, RED),
+        ("Consumo", now.power, "W", 150.0, RED),
+        ("CPU", now.cpu, "%", 100.0, GREEN),
+    ];
+    for (k, (label, v, unit, max, color)) in items.into_iter().enumerate() {
+        let c = Pos2::new(m.left() + m.width() * (k as f32 + 0.5) / 4.0, m.top() + 84.0);
+        gauge(ui.painter(), c, (mid / 12.0).clamp(24.0, 46.0), v.unwrap_or(0.0) as f32 / max, color);
+        let t = v.map_or("N/D".into(), |v| format!("{v:.0}{unit}"));
+        ui.painter().text(c, Align2::CENTER_CENTER, t, regular(19.0), TEXT);
+        ui.painter().text(c + vec2(0.0, 62.0), Align2::CENTER_CENTER, label, regular(13.0), DIM);
+    }
+    let usage: Vec<Option<f32>> = s.history.iter().map(|m| m.usage.map(|v| v as f32)).collect();
+    let plot = Rect::from_min_max(Pos2::new(m.left() + 16.0, m.top() + 200.0), m.max - vec2(16.0, 16.0));
+    put(ui.painter(), plot.left_top() - vec2(0.0, 24.0), "Uso de la GPU", 13.0, DIM, false);
+    chart(ui.painter(), plot, 100.0, &usage, RED);
+    let x = w - side;
+    let c = card(x, 0.0, side, 186.0, "CONTROLADOR Y SOFTWARE");
+    fact(ui, c.center(), "Versión instalada", &s.info.software, &format!("ADLX {}", s.info.adlx));
+    let g = card(x, 202.0, side, 186.0, "TU GRÁFICA");
+    let gb = format!("{:.0} GB {}", s.info.vram_mb as f32 / 1024.0, s.info.vram_type);
+    fact(ui, g.center(), "GPU", &s.info.name, &gb);
+    ui.add_space(GAP);
+    let (r, _) = ui.allocate_exact_size(vec2(w, ui.available_height().clamp(140.0, 388.0)), Sense::hover());
+    embers(&ui.painter_at(r), r);
+}
+/// Portada propia: rayos de brasa que salen de la esquina inferior derecha.
+fn embers(p: &Painter, r: Rect) {
+    p.rect_filled(r, 3.0, Color32::from_rgb(20, 8, 8));
+    let origin = r.right_bottom() + vec2(r.width() * 0.12, r.height() * 0.15);
+    let far = r.width() * 1.3;
+    let mut m = egui::Mesh::default();
+    for k in 0..46 {
+        let t = k as f32 / 46.0;
+        let a = std::f32::consts::PI * (1.0 + 0.02 + 0.30 * t);
+        let wide = 0.002 + 0.007 * ((k * 37 % 11) as f32 / 11.0);
+        let heat = (k * 53 % 17) as f32 / 17.0;
+        let near = Color32::from_rgba_unmultiplied(255, (70.0 + 130.0 * heat) as u8, 40, (60.0 + 120.0 * heat) as u8);
+        let n = m.vertices.len() as u32;
+        m.colored_vertex(origin, near);
+        for d in [-wide, wide] {
+            m.colored_vertex(origin + far * vec2((a + d).cos(), (a + d).sin()), Color32::from_rgba_unmultiplied(120, 10, 20, 12));
+        }
+        m.add_triangle(n, n + 1, n + 2);
+    }
+    p.add(Shape::mesh(m));
+    let c = r.left_center() + vec2(40.0, 0.0);
+    p.text(c - vec2(0.0, 14.0), Align2::LEFT_CENTER, crate::APP, semibold(44.0), TEXT);
+    p.text(c + vec2(2.0, 26.0), Align2::LEFT_CENTER, "Panel libre y ligero para tu gráfica", regular(16.0), Color32::from_gray(200));
 }
 
 fn system(ui: &mut egui::Ui, s: &State) {
-    columns(ui, 420.0, 2, |ui, i, n| {
-        if i == 0 {
-            let r = titled(ui, "GRÁFICA", 172.0);
-            fact(ui, r.center() - vec2(r.width() / 4.0, 0.0), "GPU", &s.info.name, "");
-            fact(ui, r.center() + vec2(r.width() / 4.0, 0.0), "VRAM", &format!("{} MB", s.info.vram_mb), &s.info.vram_type);
+    let mut dummy = State::default();
+    pair(ui, &mut dummy, |ui, _, i| {
+        heading(ui, if i == 0 { "Brasa" } else { "Hardware y controladores" });
+        let cells: &[[(&str, String, String); 2]] = &if i == 0 {
+            vec![[
+                ("Versión de Brasa", env!("CARGO_PKG_VERSION").into(), "Experimental".into()),
+                ("Controlador de AMD", s.info.software.clone(), format!("ADLX {}", s.info.adlx)),
+            ]]
+        } else {
+            vec![
+                [
+                    ("GPU", s.info.name.clone(), String::new()),
+                    ("VRAM", format!("{} MB", s.info.vram_mb), s.info.vram_type.clone()),
+                ],
+                [
+                    ("CPU", s.info.cpu.clone(), String::new()),
+                    ("RAM", format!("{:.0} GB", s.info.ram_mb as f32 / 1024.0), String::new()),
+                ],
+            ]
+        };
+        for row in cells {
+            let r = block(ui, 140.0);
+            ui.painter().rect_filled(r, 3.0, CELL);
+            ui.painter().vline(r.center().x, r.y_range(), Stroke::new(2.0, Color32::from_gray(24)));
+            for (k, (label, value, note)) in row.iter().enumerate() {
+                let c = r.center() + vec2(r.width() / 4.0 * if k == 0 { -1.0 } else { 1.0 }, 0.0);
+                fact(ui, c, label, value, note);
+            }
             ui.add_space(GAP);
         }
-        if i == 1 % n {
-            let r = titled(ui, "SOFTWARE", 172.0);
-            fact(ui, r.center() - vec2(r.width() / 4.0, 0.0), "Controlador de AMD", &s.info.software, "");
-            fact(ui, r.center() + vec2(r.width() / 4.0, 0.0), crate::APP, env!("CARGO_PKG_VERSION"), "Experimental");
+        if i == 0 {
+            let r = block(ui, 56.0);
+            clipped(ui, r.min + vec2(16.0, 19.0), r.width() - 32.0, &format!("Driver: {}", s.info.driver), 14.0, DIM);
             ui.add_space(GAP);
         }
     });
-    let r = block(ui, 48.0);
-    clipped(ui, r.min + vec2(16.0, 15.0), r.width() - 32.0, &format!("Driver: {}", s.info.driver), 13.0, DIM);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use egui::{Event, PointerButton, RawInput};
+    use std::time::Duration;
+
+    /// Pulsa con el raton el interruptor de una funcion, en una ventana simulada.
+    fn click(ctx: &egui::Context, state: &Mutex<State>, name: &str) {
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(COLUMN, 200.0));
+        let pos = Pos2::new(COLUMN - 32.0, 28.0);
+        let button = |pressed| Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Default::default() };
+        for events in [vec![], vec![Event::PointerMoved(pos)], vec![button(true)], vec![button(false)], vec![]] {
+            let input = RawInput { screen_rect: Some(screen), events, ..Default::default() };
+            let _ = ctx.run_ui(input, |ui| blocks(ui, &mut crate::lock(state), "Gráficos", &[&[name]]));
+        }
+    }
+    fn context() -> egui::Context {
+        let ctx = egui::Context::default();
+        let mut fonts = FontDefinitions::default();
+        fonts.families.insert(FontFamily::Name("semibold".into()), fonts.families[&FontFamily::Proportional].clone());
+        ctx.set_fonts(fonts);
+        ctx
+    }
+    fn enabled(state: &Mutex<State>, name: &str) -> Option<bool> {
+        crate::lock(state).features.iter().find(|f| f.name == name).and_then(|f| f.enabled)
+    }
+
+    #[test]
+    fn log_is_a_readable_csv() {
+        let home = std::env::temp_dir().join(format!("brasa-prueba-{}", std::process::id()));
+        let (file, path) = start_log(&home).unwrap();
+        crate::gpu::Metrics { fps: Some(144), ..Default::default() }.write_csv(&mut &*file).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        std::fs::remove_dir_all(&home).unwrap();
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!((lines.len(), lines[0]), (2, CSV_HEADER));
+        assert!(lines[1].ends_with(";144.0"));
+    }
+
+    #[test]
+    fn click_asks_for_one_change() {
+        let f = Feature { group: "Gráficos".into(), name: "Boost", supported: true, enabled: Some(false), detail: String::new() };
+        let state = Mutex::new(State { features: vec![f], ..Default::default() });
+        click(&context(), &state, "Boost");
+        assert_eq!(crate::lock(&state).requests, [("Gráficos".to_owned(), "Boost", true)]);
+        assert_eq!(enabled(&state, "Boost"), Some(true));
+    }
+
+    /// Cambia Enhanced Sync de verdad y lo deja como estaba.
+    #[test]
+    #[ignore]
+    fn click_reaches_the_driver() {
+        const NAME: &str = "Enhanced Sync";
+        let state = Arc::new(Mutex::new(State::default()));
+        let (shared, ctx) = (state.clone(), context());
+        // El driver solo admite una conexion por proceso: se abre, se lee y se cierra antes del hilo.
+        crate::lock(&state).features = crate::gpu::Gpu::open().unwrap().features();
+        let before = enabled(&state, NAME);
+        let other = ctx.clone();
+        std::thread::spawn(move || crate::sample(&shared, &other));
+        let press = || {
+            click(&ctx, &state, NAME);
+            // Sin lo que anticipa la interfaz, lo que aparezca viene del driver.
+            crate::lock(&state).features.clear();
+            std::thread::sleep(Duration::from_secs(1));
+            let read = enabled(&state, NAME);
+            if read.is_none() {
+                crate::lock(&state).requests.push(("Gráficos".into(), NAME, before.unwrap()));
+                std::thread::sleep(Duration::from_secs(1));
+            }
+            read
+        };
+        let changed = press();
+        let restored = changed.and_then(|_| press());
+        assert_eq!(changed, before.map(|on| !on));
+        assert_eq!(restored, before);
+        assert_eq!(crate::lock(&state).notice, None);
+    }
 }

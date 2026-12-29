@@ -1,40 +1,161 @@
-# Brasa (experimental)
+# Brasa
 
-Panel ligero y nativo en Rust para gráficas AMD Radeon en Windows. Usa ADLX, la
-API pública de AMD que ya instala el driver. Sin publicidad, sin telemetría y sin
-conexión a internet.
+**Un panel ligero para tarjetas gráficas AMD Radeon en Windows, hecho en Rust.**
 
-> Versión 0.1.0, preliminar. Probada únicamente en una RX 6600. No sustituye
-> todavía a AMD Software.
+> **Versión experimental (0.1.0).** Solo se ha probado en una Radeon RX 6600 con
+> Windows 11. Todavía no hace todo lo que hace AMD Software: Adrenalin.
 
-## Qué hace
+![Página de gráficos de Brasa](docs/graficos.png)
 
-- Métricas en vivo: uso, temperaturas, consumo, frecuencias, memoria, ventilador, voltaje, CPU y RAM. Los FPS, solo cuando el driver los informa.
-- Estado de las funciones de gráficos, vídeo, pantalla y ajuste de GPU que ofrece el driver.
-- Interruptores globales: Anti-Lag, Chill, Boost, RIS, RSR, AFMF, Enhanced Sync, límite de FPS, antialiasing morfológico y filtrado anisótropo. El resto se muestra, pero aún no se puede cambiar.
-- Al cerrar la ventana queda en la bandeja sin consultar la gráfica. Para salir: clic derecho, Salir.
+## Qué es
 
-## Pendiente
+Cuando tienes una gráfica AMD, lo normal es usar AMD Software: Adrenalin para ver
+la temperatura o activar funciones como Anti-Lag. Es un programa muy completo,
+pero también grande.
 
-1. Niveles e intensidades de los ajustes gráficos, y ajustes de pantalla.
-2. Perfiles por juego.
-3. Ventilador, potencia, frecuencia y voltaje, con vuelta a los valores de fábrica.
-4. Grabación y superposición en juego. ADLX no las ofrece, hay que hacerlas aparte.
+Brasa ofrece lo más usado de ese panel en un solo archivo de unos 5 MB: ver cómo
+va tu gráfica y encender o apagar sus funciones. No tiene anuncios, no pide
+cuenta, no recoge datos y no se conecta a internet.
 
-## Compilar
+**Brasa no sustituye al driver.** El driver es lo que hace funcionar la gráfica y
+tiene que seguir instalado. Brasa es otra ventana para manejarlo.
 
-Necesita Rust, las herramientas de C++ de Visual Studio y el driver de AMD.
+## Qué puedes hacer
+
+### Ver tu gráfica en directo
+
+| Dato | Para qué sirve |
+| --- | --- |
+| Utilización | Cuánto está trabajando la gráfica |
+| Temperatura y punto caliente | La media del chip y su zona más caliente |
+| Consumo | Vatios que está gastando |
+| Velocidad del reloj y voltaje | A qué ritmo trabaja y con cuánta tensión |
+| Ventilador | Vueltas por minuto; 0 es normal si está fría |
+| Memoria de la GPU | Cuánta memoria de vídeo está ocupada |
+| CPU y RAM | Uso del procesador y de la memoria del PC |
+| FPS | Fotogramas por segundo, solo si el driver los da |
+
+Puedes elegir cada cuánto se actualizan, ocultar grupos y **guardar un registro**
+en un archivo CSV, que se abre con Excel, en `Documentos\Brasa`.
+
+### Encender y apagar funciones
+
+| Función | Qué hace |
+| --- | --- |
+| Anti-Lag | Acorta el tiempo entre que mueves el ratón y lo ves en pantalla |
+| Boost | Baja la resolución en movimientos rápidos para ganar fluidez |
+| Chill | Baja los FPS cuando no te mueves, para gastar y calentar menos |
+| Nitidez de imagen (RIS) | Realza los detalles |
+| Super Resolution (RSR) | Agranda juegos que se dibujan a menor resolución |
+| Fluid Motion Frames (AFMF) | Crea fotogramas intermedios para que se vea más fluido |
+| Enhanced Sync | Reduce los cortes de imagen con poco retraso |
+| Límite de FPS (FRTC) | Pone un tope de fotogramas por segundo |
+| Antialiasing morfológico | Suaviza los bordes dentados |
+| Filtrado anisótropo | Mejora las texturas vistas de lado |
+| FreeSync | Sincroniza el monitor con la gráfica |
+| Superresolución virtual (VSR) | Dibuja por encima de la resolución del monitor |
+| Escalado por GPU y por enteros | Decide cómo se amplía la imagen |
+
+Son ajustes generales, para todos los juegos. Si tu gráfica o tu monitor no
+admiten una función, Brasa lo indica y no muestra el interruptor.
+
+### Consultar la configuración
+
+Brasa también muestra, sin poder cambiarlos todavía, los límites de frecuencia,
+voltaje, potencia y ventilador, el formato de color de la pantalla y los datos de
+tu equipo. Hay un buscador para encontrar cualquier función.
+
+### Dejarlo en segundo plano
+
+Al cerrar la ventana, Brasa se queda junto al reloj y deja de consultar la
+gráfica, salvo que haya un registro en marcha. Para cerrarlo del todo, haz clic
+derecho en la llama y elige **Salir**.
+
+## Por qué es nativa
+
+Muchos programas actuales son en realidad una página web con un navegador
+completo dentro. Funcionan, pero ocupan más y gastan más memoria.
+
+Una aplicación **nativa** es un programa que Windows ejecuta directamente, sin
+navegador ni intermediarios. Por eso Brasa es un solo archivo, no se instala y se
+puede dejar abierta sin que se note.
+
+## Por qué está en Rust
+
+Rust es un lenguaje de programación pensado para hacer programas rápidos y
+difíciles de romper:
+
+- **Es rápido.** Se convierte en código que el procesador ejecuta directamente.
+- **Evita fallos típicos.** Antes de crear el programa, comprueba el uso de la
+  memoria y rechaza errores que en otros lenguajes acaban en cierres inesperados.
+  La excepción es la parte que habla con el driver de AMD: ahí Rust no puede
+  comprobarlo todo, así que se mantiene pequeña y separada.
+- **Permite repartir el trabajo con seguridad.** Una parte dibuja la ventana y
+  otra habla con el driver. Si el driver tarda, la ventana sigue respondiendo.
+
+## Medidas
+
+Tomadas en un solo equipo (RX 6600, 1440p a 165 Hz); en el tuyo variarán.
+
+| | Brasa |
+| --- | --- |
+| Tamaño | Un archivo de unos 5 MB |
+| Memoria | Alrededor de 100 MB |
+| Tiempo entre fotogramas al dibujar sin parar | 6 ms, el máximo del monitor |
+
+Para repetir la última, define `BRASA_BENCH=1` y abre `brasa.exe` desde una consola.
+
+## Qué falta
+
+1. Cambiar niveles e intensidades, no solo encender y apagar.
+2. Perfiles distintos para cada juego.
+3. Cambiar ventilador, potencia, frecuencia y voltaje, con vuelta a fábrica.
+4. Grabar la pantalla y mostrar datos encima del juego.
+
+Sin probar todavía: los FPS dentro de un juego, los interruptores de pantalla,
+equipos con varios monitores o varias gráficas y un reinicio del driver con
+Brasa abierta.
+
+## Cómo compilarla
+
+Necesitas Windows, [Rust](https://rustup.rs), las herramientas de C++ de Visual
+Studio y el driver de AMD.
 
 ```powershell
 cargo build --release
 ```
 
-Si la ruta de la carpeta es muy larga, define antes `CARGO_TARGET_DIR` con una corta.
-`brasa.exe --probe` escribe el diagnóstico en la consola y `brasa.exe --set "Anti-Lag" on`
-cambia un interruptor.
+El programa queda en `target\release\brasa.exe`. Si la ruta de la carpeta es muy
+larga, define antes `CARGO_TARGET_DIR` con una corta.
 
-`src/adlx/sys.rs` se genera con `tools/gen_adlx.py` desde las cabeceras del
-[SDK ADLX](https://github.com/GPUOpen-LibrariesAndSDKs/ADLX), con licencia MIT
-(ver `LICENSE-ADLX.txt`).
+Desde la consola también puedes usar:
 
-Proyecto independiente, sin relación con AMD. AMD y Radeon son marcas de Advanced Micro Devices, Inc.
+```powershell
+brasa.exe --probe
+brasa.exe --set "Anti-Lag" on
+```
+
+El primero muestra todo lo que lee del driver; el segundo cambia una función.
+
+Pruebas: `cargo test`. Las que necesitan una gráfica AMD se ejecutan con
+`cargo test --release -- --ignored --test-threads=1`; una de ellas activa Enhanced Sync un
+momento y lo deja como estaba.
+
+## Cómo funciona por dentro
+
+Brasa usa [ADLX](https://github.com/GPUOpen-LibrariesAndSDKs/ADLX), la vía
+pública que AMD ofrece para que otros programas hablen con su driver. No contiene
+código, logotipos ni imágenes de AMD Software.
+
+| Archivo | Qué hace |
+| --- | --- |
+| `src/ui.rs` | Dibuja la ventana |
+| `src/main.rs` | Arranque y conexión continua con el driver |
+| `src/gpu.rs` | Lee métricas y cambia funciones |
+| `src/window.rs` | Icono junto al reloj y ventana de Windows |
+| `src/adlx/` | Conexión con ADLX; `sys.rs` se genera con `tools/gen_adlx.py` |
+
+Las definiciones de ADLX tienen licencia MIT (ver `LICENSE-ADLX.txt`).
+
+Proyecto independiente, sin relación con AMD. AMD y Radeon son marcas de Advanced
+Micro Devices, Inc.

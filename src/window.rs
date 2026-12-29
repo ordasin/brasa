@@ -1,6 +1,6 @@
 //! Lo que egui no cubre: bandeja, instancia unica y ocultar la ventana.
 use crate::APP;
-use std::ptr::{null, null_mut};
+use std::ptr::null_mut;
 use std::sync::atomic::{AtomicBool, Ordering};
 use tray_icon::{
     Icon, MouseButton, TrayIcon, TrayIconBuilder, TrayIconEvent,
@@ -9,6 +9,7 @@ use tray_icon::{
 use windows_sys::Win32::{
     Foundation::{ERROR_ALREADY_EXISTS, GetLastError, HWND},
     System::{
+        Registry::{HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ, RegGetValueW},
         Console::{ATTACH_PARENT_PROCESS, AttachConsole},
         Threading::CreateMutexW,
     },
@@ -24,8 +25,9 @@ fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain([0]).collect()
 }
 fn hwnd() -> HWND {
-    // SAFETY: titulo terminado en cero; un resultado nulo se tolera en todos los usos.
-    unsafe { FindWindowW(null(), wide(APP).as_ptr()) }
+    // La clase es la que registra winit. Solo por titulo se podria acertar una carpeta llamada «Brasa».
+    // SAFETY: textos terminados en cero; un resultado nulo se tolera en todos los usos.
+    unsafe { FindWindowW(wide("Window Class").as_ptr(), wide(APP).as_ptr()) }
 }
 pub fn show() {
     let h = hwnd();
@@ -108,4 +110,18 @@ pub fn tray(ctx: eframe::egui::Context) -> Option<TrayIcon> {
         .with_icon(Icon::from_rgba(icon_rgba(ICON), ICON, ICON).ok()?)
         .build()
         .ok()
+}
+
+pub fn cpu_name() -> String {
+    let (key, value) = (wide("HARDWARE\\DESCRIPTION\\System\\CentralProcessor\\0"), wide("ProcessorNameString"));
+    let mut buf = [0u16; 128];
+    let mut size = std::mem::size_of_val(&buf) as u32;
+    // SAFETY: `size` es el tamano real del destino en bytes.
+    let r = unsafe {
+        RegGetValueW(HKEY_LOCAL_MACHINE, key.as_ptr(), value.as_ptr(), RRF_RT_REG_SZ, null_mut(), buf.as_mut_ptr().cast(), &mut size)
+    };
+    if r != 0 {
+        return String::new();
+    }
+    String::from_utf16_lossy(buf.split(|c| *c == 0).next().unwrap_or(&[])).trim().to_owned()
 }

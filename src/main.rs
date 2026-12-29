@@ -5,7 +5,7 @@ mod ui;
 mod window;
 
 use eframe::egui;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 pub const APP: &str = "Brasa";
@@ -17,11 +17,20 @@ pub struct State {
     /// La lista de funciones solo se relee mientras se esta mirando.
     pub want_features: bool,
     /// Cambios pedidos desde la ventana y pendientes de enviar al driver.
-    pub requests: Vec<(&'static str, bool)>,
+    pub requests: Vec<(String, &'static str, bool)>,
+    /// Segundos entre lecturas de metricas; 0 equivale a 1.
+    pub interval: f32,
+    /// Registro en curso a un archivo CSV.
+    pub log: Option<(Arc<std::fs::File>, std::path::PathBuf)>,
     pub notice: Option<String>,
     pub info: gpu::Info,
     pub features: Vec<gpu::Feature>,
     pub history: std::collections::VecDeque<gpu::Metrics>,
+}
+
+/// Un fallo en el hilo del driver no debe tumbar tambien la ventana.
+pub fn lock(state: &Mutex<State>) -> MutexGuard<'_, State> {
+    state.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 fn main() -> eframe::Result {
@@ -43,7 +52,7 @@ fn main() -> eframe::Result {
                 std::process::exit(2)
             }
         };
-        if let Err(e) = gpu::Gpu::open().and_then(|g| g.set(name, on)) {
+        if let Err(e) = gpu::Gpu::open().and_then(|g| g.set("Gráficos", name, on)) {
             eprintln!("{e}");
             std::process::exit(1)
         }
@@ -59,7 +68,8 @@ fn main() -> eframe::Result {
         renderer: eframe::Renderer::Glow,
         viewport: egui::ViewportBuilder::default()
             .with_title(APP)
-            .with_inner_size([1280.0, 800.0])
+            .with_decorations(false)
+            .with_inner_size([1440.0, 900.0])
             .with_min_inner_size([860.0, 520.0])
             .with_icon(egui::IconData { rgba: window::icon_rgba(window::ICON), width: window::ICON, height: window::ICON }),
         ..Default::default()
@@ -70,46 +80,79 @@ fn main() -> eframe::Result {
         Box::new(|cc| {
             let state = Arc::new(Mutex::new(State::default()));
             let (shared, ctx) = (state.clone(), cc.egui_ctx.clone());
-            std::thread::spawn(move || sample(shared, ctx));
-            Ok(Box::new(ui::Ui::new(&cc.egui_ctx, state)))
+            let worker = std::thread::spawn(move || sample(&shared, &ctx));
+            Ok(Box::new(ui::Ui::new(&cc.egui_ctx, state, worker.thread().clone())))
         }),
     )
 }
 
-/// Hilo unico que habla con el driver. En la bandeja no consulta nada.
-fn sample(state: Arc<Mutex<State>>, ctx: egui::Context) {
+/// Hilo unico que habla con el driver. Si la conexion se pierde, avisa y vuelve a intentarlo.
+fn sample(state: &Mutex<State>, ctx: &egui::Context) {
+    loop {
+        let end = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| session(state, ctx)));
+        let error = end.unwrap_or_else(|_| "Fallo interno al leer el driver".into());
+        let mut s = lock(state);
+        s.requests.clear();
+        s.error = Some(format!("{error}. Reintentando…"));
+        drop(s);
+        ctx.request_repaint();
+        std::thread::sleep(Duration::from_secs(3));
+    }
+}
+
+/// Atiende a la ventana hasta que el driver deja de responder; devuelve el motivo.
+fn session(state: &Mutex<State>, ctx: &egui::Context) -> String {
     let gpu = match gpu::Gpu::open() {
         Ok(g) => g,
-        Err(e) => {
-            state.lock().unwrap().error = Some(e);
-            ctx.request_repaint();
-            return;
-        }
+        Err(e) => return e,
     };
-    state.lock().unwrap().info = gpu.info();
+    let info = gpu.info();
+    {
+        let mut s = lock(state);
+        (s.info, s.error) = (info, None);
+    }
     let mut last_features: Option<Instant> = None;
     let mut next_metrics = Instant::now();
+    let (mut answered, mut silent) = (false, 0);
     loop {
-        let (requests, wanted) = {
-            let mut s = state.lock().unwrap();
-            (std::mem::take(&mut s.requests), s.want_features)
+        let (requests, wanted, interval, log) = {
+            let mut s = lock(state);
+            let interval = if s.interval > 0.0 { s.interval } else { 1.0 };
+            (std::mem::take(&mut s.requests), s.want_features, interval, s.log.as_ref().map(|l| l.0.clone()))
         };
-        for (name, on) in requests {
-            let notice = gpu.set(name, on).err().map(|e| format!("{name}: {e}"));
+        for (group, name, on) in requests {
+            let notice = gpu.set(&group, name, on).err().map(|e| format!("{name}: {e}"));
             // Se relee todo: el driver puede apagar otras funciones incompatibles.
             let features = gpu.features();
-            let mut s = state.lock().unwrap();
+            let mut s = lock(state);
             (s.notice, s.features) = (notice, features);
             drop(s);
             ctx.request_repaint();
         }
-        if Instant::now() >= next_metrics && window::is_visible() {
-            next_metrics = Instant::now() + Duration::from_secs(1);
+        let visible = window::is_visible();
+        if Instant::now() >= next_metrics && (log.is_some() || visible) {
+            next_metrics = Instant::now() + Duration::from_secs_f32(interval);
             let metrics = gpu.metrics();
+            if metrics.is_empty() {
+                silent += 1;
+                if answered && silent >= 3 {
+                    return "El driver dejó de responder".into();
+                }
+            } else {
+                (answered, silent) = (true, 0);
+            }
+            // Ni el driver ni el disco se tocan con el estado bloqueado: la ventana no debe esperarlos.
+            let written = log.map_or(Ok(()), |file| metrics.write_csv(&mut &*file));
             let stale = last_features.is_none_or(|t| wanted && t.elapsed() > Duration::from_secs(5));
             let features = stale.then(|| gpu.features());
-            let mut s = state.lock().unwrap();
-            if let Some(f) = features {
+            let mut s = lock(state);
+            if let Err(e) = written {
+                (s.log, s.notice) = (None, Some(format!("Se detuvo el registro: {e}")));
+            }
+            // Con un cambio recien pedido, esta lectura ya es antigua.
+            if let Some(f) = features
+                && s.requests.is_empty()
+            {
                 s.features = f;
                 last_features = Some(Instant::now());
             }
@@ -118,9 +161,12 @@ fn sample(state: Arc<Mutex<State>>, ctx: egui::Context) {
             }
             s.history.push_back(metrics);
             drop(s);
-            ctx.request_repaint();
+            if visible {
+                ctx.request_repaint();
+            }
         }
-        std::thread::sleep(Duration::from_millis(100));
+        // La ventana despierta este hilo en cuanto se pulsa un interruptor.
+        std::thread::park_timeout(Duration::from_millis(100));
     }
 }
 
