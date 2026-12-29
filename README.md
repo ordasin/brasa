@@ -2,7 +2,7 @@
 
 **Un panel ligero para tarjetas gráficas AMD Radeon en Windows, hecho en Rust.**
 
-> **Versión experimental (0.4.0).** Solo se ha probado en una Radeon RX 6600 con
+> **Versión experimental (0.5.0).** Solo se ha probado en una Radeon RX 6600 con
 > Windows 11. Todavía no hace todo lo que hace AMD Software: Adrenalin.
 
 ![Página de gráficos de Brasa](docs/graficos.png)
@@ -113,10 +113,29 @@ el primero que se abrió.
 
 Los perfiles se guardan en tu equipo, en `%APPDATA%\Brasa\perfiles.txt`.
 
+### Ventilador y potencia
+
+En **Rendimiento → Ajuste** puedes cambiar:
+
+| Ajuste | Qué hace |
+| --- | --- |
+| Límite de potencia | Cuánta energía puede gastar la gráfica, por encima o por debajo de lo normal |
+| Curva del ventilador | A qué velocidad gira según la temperatura; los puntos se arrastran o se mueven con las flechas |
+| Zero RPM | Si el ventilador se para cuando la gráfica está fría |
+
+- Nada cambia hasta que pulsas **Aplicar** dos veces; antes ves la lista de cambios.
+- Solo se aceptan valores que el driver permite, y el ventilador nunca baja al subir la temperatura.
+- Después de aplicar, Brasa comprueba lo que ha quedado puesto. Si algo falla, lo deshace.
+- **Valores de fábrica** quita todos los ajustes de la gráfica, también los hechos en Adrenalin.
+
+El driver pide 5 °C entre los puntos de la curva. Si están más juntos, al mover uno
+Brasa separa los demás hacia el lado frío. Los ajustes siguen puestos al cerrar
+Brasa. Subir la potencia da más calor, ruido y consumo: hazlo poco a poco.
+
 ### Consultar la configuración
 
-Brasa también muestra, sin poder cambiarlos todavía, los límites de frecuencia,
-voltaje, potencia y ventilador, y los datos de tu equipo. Hay un buscador para encontrar cualquier función.
+Brasa también muestra, sin poder cambiarlos todavía, la frecuencia y el voltaje, y
+los datos de tu equipo. Hay un buscador para encontrar cualquier función.
 
 ### Dejarlo en segundo plano
 
@@ -160,12 +179,16 @@ Para repetir la última, define `BRASA_BENCH=1` y abre `brasa.exe` desde una con
 
 ## Qué falta
 
-1. Cambiar ventilador, potencia, frecuencia y voltaje, con vuelta a fábrica.
+1. Cambiar frecuencia y voltaje.
 2. Crear resoluciones personalizadas.
 3. Grabar la pantalla y mostrar datos encima del juego.
 
-Sin probar todavía: los FPS y los perfiles dentro de un juego real, los interruptores de pantalla,
-cambiar la profundidad o el formato de color, borrar la caché de sombreadores,
+Fallo conocido: en la RX 6600 el driver a veces acepta apagar el escalado por GPU y
+no lo hace. Brasa lo comprueba y avisa.
+
+Sin probar todavía: el ventilador y la potencia con la gráfica a plena carga o
+tras reiniciar el equipo, los FPS y los perfiles dentro de un juego real, los
+interruptores de pantalla, cambiar la profundidad o el formato de color, borrar la caché de sombreadores,
 equipos con varios monitores o varias gráficas y un reinicio del driver con
 Brasa abierta.
 

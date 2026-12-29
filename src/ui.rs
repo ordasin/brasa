@@ -1,6 +1,6 @@
 use crate::{
     State, profiles,
-    gpu::{CSV_HEADER, Change, Feature, Level, Metrics, CUSTOM_COLOR, SHADER_CACHE},
+    gpu::{CSV_HEADER, Change, Feature, Level, Metrics, Tune, TuneRequest, Tuning, CUSTOM_COLOR, FAN_GAP, SHADER_CACHE, space_curve},
     window,
 };
 use eframe::egui::{
@@ -357,7 +357,7 @@ impl eframe::App for Ui {
                 _ => search(ui, &mut s, &self.query),
             });
         });
-        if !s.requests.is_empty() || s.save_profiles {
+        if !s.requests.is_empty() || s.save_profiles || s.tune.is_some() {
             self.worker.unpark();
         }
         drop(s);
@@ -1002,6 +1002,164 @@ fn search(ui: &mut egui::Ui, s: &mut State, query: &str) {
     }
 }
 
+/// Potencia, Zero RPM y los botones. Nada llega al driver hasta pulsar «Aplicar» dos veces.
+fn tuning_controls(ui: &mut egui::Ui, s: &mut State, t: &Tuning, draft: &mut Tune) {
+    heading(ui, "Potencia y ventilador");
+    let id = ui.scope_id().with("tuning");
+    if let Some(v) = draft.power {
+        let l = Level { label: "Límite de potencia", unit: "%", value: v, min: t.powers.0, max: t.powers.1, step: 1, options: vec![] };
+        if let Some(v) = level_row(ui, &l, id.with("power"), draft.zero_rpm.is_none()) {
+            draft.power = Some(v);
+        }
+        ui.add_space(2.0);
+    }
+    if let Some(on) = draft.zero_rpm {
+        let options = vec![(1, "Parado con la gráfica fría"), (0, "Siempre girando")];
+        let l = Level { label: "Zero RPM", unit: "", value: on as i32, min: 0, max: 0, step: 1, options };
+        if let Some(v) = level_row(ui, &l, id.with("zero"), true) {
+            draft.zero_rpm = Some(v == 1);
+        }
+    }
+    ui.add_space(GAP);
+    let changes = tuning_changes(&t.now, draft);
+    let hot = draft.power > t.now.power;
+    let r = block(ui, 84.0 + 22.0 * (changes.len().max(1) + hot as usize) as f32);
+    let mut at = r.min + vec2(16.0, 14.0);
+    if changes.is_empty() {
+        put(ui.painter(), at, "Sin cambios pendientes", 14.0, DIM, false);
+        at.y += 22.0;
+    }
+    for c in &changes {
+        clipped(ui, at, r.width() - 32.0, c, 14.0, TEXT);
+        at.y += 22.0;
+    }
+    if hot {
+        clipped(ui, at, r.width() - 32.0, "Más potencia es más calor, ruido y consumo.", 14.0, YELLOW);
+    }
+    let row = Rect::from_min_max(Pos2::new(r.left() + 4.0, r.bottom() - 58.0), Pos2::new(r.right() - 4.0, r.bottom() - 6.0));
+    let third = row.width() / 3.0;
+    let area = |k: usize| Rect::from_min_size(row.min + vec2(third * k as f32, 0.0), vec2(third, row.height()));
+    if !changes.is_empty() {
+        // El identificador incluye los valores: si cambian entre las dos pulsaciones, hay que empezar otra vez.
+        if confirm_button(ui, area(0), id.with(("apply", format!("{draft:?}"))), "Aplicar", "Pulsa otra vez") {
+            s.tune = Some(TuneRequest::Apply(draft.clone()));
+        }
+        let b = Rect::from_min_size(area(1).left_center() + vec2(12.0, -18.0), vec2(third - 24.0, 36.0));
+        if button(ui, b, "discard", "Descartar", false).clicked() {
+            *draft = t.now.clone();
+        }
+    }
+    if !t.factory && confirm_button(ui, area(2), id.with("reset"), "Valores de fábrica", "Pulsa otra vez") {
+        s.tune = Some(TuneRequest::Reset);
+    }
+}
+
+fn tuning_changes(now: &Tune, draft: &Tune) -> Vec<String> {
+    let mut out = vec![];
+    if let (Some(a), Some(b)) = (now.power, draft.power)
+        && a != b
+    {
+        out.push(format!("Límite de potencia: de {a} % a {b} %"));
+    }
+    if now.zero_rpm != draft.zero_rpm {
+        let text = if draft.zero_rpm == Some(true) { "El ventilador se parará con la gráfica fría" } else { "El ventilador girará siempre" };
+        out.push(text.into());
+    }
+    for (a, b) in now.curve.iter().zip(&draft.curve).filter(|(a, b)| a != b) {
+        out.push(format!("Ventilador: de {} % a {} °C a {} % a {} °C", a.1, a.0, b.1, b.0));
+    }
+    out
+}
+
+/// Curva con puntos que se arrastran o se mueven con las flechas. Un punto nunca pasa a sus vecinos.
+fn fan_curve(ui: &mut egui::Ui, t: &Tuning, draft: &mut Tune, temp: Option<f64>) {
+    if draft.curve.is_empty() {
+        return;
+    }
+    heading(ui, "Curva del ventilador");
+    let r = block(ui, 300.0);
+    let plot = Rect::from_min_max(r.min + vec2(56.0, 20.0), r.max - vec2(24.0, 40.0));
+    let (tr, sr) = (t.temps, (0, 100));
+    let part = |v: f32, (a, b): (i32, i32)| (v - a as f32) / (b - a).max(1) as f32;
+    let at = |c: f32, s: f32| Pos2::new(plot.left() + plot.width() * part(c, tr), plot.bottom() - plot.height() * part(s, sr));
+    for s in [0, 25, 50, 75, 100] {
+        let y = at(tr.0 as f32, s as f32).y;
+        ui.painter().hline(plot.x_range(), y, Stroke::new(1.0, LINE));
+        ui.painter().text(Pos2::new(plot.left() - 10.0, y), Align2::RIGHT_CENTER, format!("{s} %"), regular(12.0), DIM);
+    }
+    for c in (tr.0..=tr.1).filter(|c| c % 25 == 0) {
+        let x = at(c as f32, 0.0).x;
+        ui.painter().vline(x, plot.y_range(), Stroke::new(1.0, LINE));
+        ui.painter().text(Pos2::new(x, plot.bottom() + 8.0), Align2::CENTER_TOP, format!("{c} °C"), regular(12.0), DIM);
+    }
+    if let Some(c) = temp.map(|c| c as f32).filter(|c| (tr.0 as f32..=tr.1 as f32).contains(c)) {
+        ui.painter().vline(at(c, 0.0).x, plot.y_range(), Stroke::new(2.0, YELLOW.gamma_multiply(0.6)));
+        ui.painter().text(at(c, 100.0) + vec2(6.0, 2.0), Align2::LEFT_TOP, format!("Ahora {c:.0} °C"), regular(12.0), YELLOW);
+    }
+    let mut label = None;
+    for i in 0..draft.curve.len() {
+        let id = ui.scope_id().with(("fan", i));
+        let (c, s) = draft.curve[i];
+        let resp = ui.interact(Rect::from_center_size(at(c as f32, s as f32), Vec2::splat(28.0)), id, Sense::click_and_drag());
+        let resp = resp.on_hover_cursor(CursorIcon::Grab);
+        if resp.clicked() || resp.drag_started() {
+            resp.request_focus();
+        }
+        let mut want = (c, s);
+        if resp.dragged()
+            && let Some(p) = resp.interact_pointer_pos()
+        {
+            let pick = |t: f32, (a, b): (i32, i32)| (a as f32 + t * (b - a) as f32).round() as i32;
+            want = (pick((p.x - plot.left()) / plot.width(), tr), pick((plot.bottom() - p.y) / plot.height(), sr));
+        }
+        if resp.has_focus() {
+            let filter = egui::EventFilter { horizontal_arrows: true, vertical_arrows: true, ..Default::default() };
+            ui.memory_mut(|m| m.set_focus_lock_filter(id, filter));
+            let count = |k| ui.input(|i| i.num_presses(k)) as i32;
+            want.0 += count(egui::Key::ArrowRight) - count(egui::Key::ArrowLeft);
+            want.1 += count(egui::Key::ArrowUp) - count(egui::Key::ArrowDown);
+        }
+        if want != (c, s) {
+            space_curve(&mut draft.curve, tr.0);
+            draft.curve[i] = keep_between(&draft.curve, i, want, t);
+        }
+        let name = format!("Punto {}: {} % a {} °C", i + 1, draft.curve[i].1, draft.curve[i].0);
+        resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Slider, true, &name));
+        if resp.hovered() || resp.dragged() || resp.has_focus() {
+            label = Some((i, format!("{} % a {} °C", draft.curve[i].1, draft.curve[i].0)));
+        }
+    }
+    let line = |c: &[(i32, i32)]| {
+        let mut v: Vec<Pos2> = c.iter().map(|p| at(p.0 as f32, p.1 as f32)).collect();
+        // Fuera de los puntos la velocidad se mantiene.
+        v.insert(0, Pos2::new(plot.left(), v[0].y));
+        v.push(Pos2::new(plot.right(), v[v.len() - 1].y));
+        v
+    };
+    if draft.curve != t.now.curve {
+        ui.painter().add(Shape::line(line(&t.now.curve), Stroke::new(2.0, DIM.gamma_multiply(0.5))));
+    }
+    ui.painter().add(Shape::line(line(&draft.curve), Stroke::new(2.0, RED)));
+    for (i, p) in draft.curve.iter().enumerate() {
+        let p = at(p.0 as f32, p.1 as f32);
+        let active = label.as_ref().is_some_and(|l| l.0 == i);
+        ui.painter().circle(p, if active { 8.0 } else { 6.0 }, RED, Stroke::new(2.0, TEXT));
+    }
+    if let Some((i, text)) = label {
+        let p = at(draft.curve[i].0 as f32, draft.curve[i].1 as f32);
+        // Abajo a la derecha del punto la curva no lo tapa, salvo junto al borde.
+        let (d, align) = if p.x > plot.right() - 120.0 { (vec2(-14.0, 10.0), Align2::RIGHT_TOP) } else { (vec2(14.0, 10.0), Align2::LEFT_TOP) };
+        ui.painter().text(p + d, align, text, semibold(14.0), TEXT);
+    }
+}
+
+/// Temperatura siempre creciente, con la separacion que pide el driver, y velocidad que nunca baja.
+fn keep_between(curve: &[(i32, i32)], i: usize, want: (i32, i32), t: &Tuning) -> (i32, i32) {
+    let low = i.checked_sub(1).map_or((t.temps.0, t.speeds.0), |k| (curve[k].0 + FAN_GAP, curve[k].1));
+    let high = curve.get(i + 1).map_or((t.temps.1, t.speeds.1), |n| (n.0 - FAN_GAP, n.1));
+    (want.0.min(high.0).max(low.0), want.1.min(high.1).max(low.1))
+}
+
 fn tuning(ui: &mut egui::Ui, s: &mut State) {
     let m = s.history.back().copied().unwrap_or_default();
     let factory = s.features.iter().find(|f| f.name == "Valores de fábrica").map(|f| f.detail == "Sin modificar");
@@ -1054,9 +1212,16 @@ fn tuning(ui: &mut egui::Ui, s: &mut State) {
         }
     }
     ui.add_space(GAP);
+    if let Some(t) = s.tuning.clone() {
+        let mut draft = s.draft.clone().unwrap_or_else(|| t.now.clone());
+        pair(ui, s, |ui, s, i| if i == 0 { tuning_controls(ui, s, &t, &mut draft) } else { fan_curve(ui, &t, &mut draft, m.temp) });
+        // Con un ajuste en marcha manda lo que diga el driver al terminar.
+        s.draft = Some(draft).filter(|d| *d != t.now && s.tune.is_none());
+        ui.add_space(GAP);
+    }
     pair(ui, s, |ui, s, i| {
-        let left: &[&[&str]] = &[&["Frecuencia y voltaje"], &["Memoria de vídeo"], &["Smart Access Memory"]];
-        let right: &[&[&str]] = &[&["Curva de ventilador"], &["Límite de potencia"], &["Ajuste automático", "Perfiles predefinidos"]];
+        let left: &[&[&str]] = &[&["Frecuencia y voltaje"], &["Memoria de vídeo"]];
+        let right: &[&[&str]] = &[&["Ajuste automático", "Perfiles predefinidos"], &["Smart Access Memory"]];
         blocks(ui, s, "Ajuste de GPU", if i == 0 { left } else { right });
     });
 }
@@ -1575,11 +1740,84 @@ mod tests {
         assert_eq!(state.profiles[0].values.values().copied().collect::<Vec<_>>(), [0, 1]);
     }
 
+    /// Arrastrar un punto o pulsar una vez no cambia nada; la segunda pulsacion lo pide todo junto.
+    #[test]
+    fn tuning_needs_two_clicks() {
+        let now = Tune { curve: vec![(30, 30), (50, 44), (65, 100)], zero_rpm: Some(true), power: Some(0) };
+        let t = Tuning { now: now.clone(), temps: (25, 100), speeds: (30, 100), powers: (-6, 20), factory: true };
+        let mut state = State { tuning: Some(t.clone()), ..Default::default() };
+        let ctx = context();
+        let frame = |events, state: &mut State| {
+            let input = RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1400.0, 1400.0))), events, ..Default::default() };
+            draw(&ctx, input, |ui| tuning(ui, state))
+        };
+        let press = |pos, pressed| Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Default::default() };
+        frame(vec![], &mut state);
+        let shapes = frame(vec![], &mut state);
+        let points: Vec<Pos2> = shapes.iter().filter_map(|s| match &s.shape { Shape::Circle(c) if c.radius == 6.0 => Some(c.center), _ => None }).collect();
+        assert_eq!(points.len(), 3);
+        // El punto central se lleva muy a la derecha y abajo: se para junto a sus vecinos.
+        let far = points[1] + vec2(900.0, 900.0);
+        for e in [Event::PointerMoved(points[1]), press(points[1], true), Event::PointerMoved(points[1] + vec2(20.0, 5.0)), Event::PointerMoved(far), press(far, false)] {
+            frame(vec![e], &mut state);
+        }
+        let draft = state.draft.clone().expect("no hay cambios");
+        assert_eq!(draft.curve, [(30, 30), (60, 30), (65, 100)]);
+        assert!(t.check(&draft).is_ok() && state.tune.is_none());
+        let click = |text: &str, state: &mut State| {
+            let shapes = frame(vec![], state);
+            let pos = shapes.into_iter().find_map(|s| match s.shape { Shape::Text(t) if t.galley.text() == text => Some(t.visual_bounding_rect().center()), _ => None });
+            let pos = pos.unwrap_or_else(|| panic!("no se ve «{text}»"));
+            for e in [Event::PointerMoved(pos), press(pos, true), press(pos, false)] {
+                frame(vec![e], state);
+            }
+        };
+        click("Aplicar", &mut state);
+        assert!(state.tune.is_none());
+        click("Pulsa otra vez", &mut state);
+        assert_eq!(state.tune.take(), Some(TuneRequest::Apply(draft.clone())));
+        state.draft = Some(draft);
+        click("Descartar", &mut state);
+        assert!(state.draft.is_none() && state.tune.is_none());
+    }
+
     /// Dibuja un fotograma. Las texturas no se usan y egui exige descartarlas a proposito.
     fn draw(ctx: &egui::Context, input: RawInput, f: impl FnMut(&mut egui::Ui)) -> Vec<egui::epaint::ClippedShape> {
         let mut out = ctx.run_ui(input, f);
         out.textures_delta.clear();
         out.shapes
+    }
+    /// El camino completo de los botones: aplicar, seguir puesto tras salir de Brasa y volver a fabrica.
+    #[test]
+    #[ignore]
+    fn tuning_follows_the_buttons() {
+        let before = crate::gpu::Gpu::open().unwrap().read_tuning().unwrap();
+        assert!(before.factory, "hay ajustes propios: no se tocan");
+        let state = Arc::new(Mutex::new(State::default()));
+        let (shared, ctx) = (state.clone(), context());
+        let worker = std::thread::spawn(move || crate::sample(&shared, &ctx));
+        let send = |r| {
+            crate::lock(&state).tune = Some(r);
+            std::thread::sleep(Duration::from_millis(1500));
+            let mut s = crate::lock(&state);
+            println!("{:?} {:?}", s.notice, s.tuning.as_ref().map(|t| (&t.now, t.factory)));
+            (s.notice.take(), s.tuning.clone().unwrap())
+        };
+        let mut want = Tune { power: Some(2), ..before.now.clone() };
+        want.curve[1].1 += 2;
+        space_curve(&mut want.curve, before.temps.0);
+        let (_, applied) = send(TuneRequest::Apply(want.clone()));
+        lock_quit(&state, true);
+        worker.join().unwrap();
+        lock_quit(&state, false);
+        let kept = crate::gpu::Gpu::open().unwrap().read_tuning().unwrap();
+        let (shared, ctx) = (state.clone(), context());
+        let worker = std::thread::spawn(move || crate::sample(&shared, &ctx));
+        let (_, reset) = send(TuneRequest::Reset);
+        lock_quit(&state, true);
+        worker.join().unwrap();
+        assert_eq!(reset, before);
+        assert!(applied.now == want && kept.now == want);
     }
     fn lock_quit(state: &Mutex<State>, quit: bool) {
         crate::lock(state).quit = quit;

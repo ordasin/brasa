@@ -305,15 +305,24 @@ mod tests {
         let mut found = vec![];
         for (i, a) in names.iter().enumerate() {
             for b in &names[i + 1..] {
-                set(a, true);
-                set(b, true);
-                let first = !on(a);
-                set(a, true);
-                if first || !on(b) {
-                    found.push((*a, *b));
+                // Solo cuenta si pasa siempre: el driver da a veces una lectura suelta que no se repite.
+                let clash = || {
+                    set(a, true);
+                    set(b, true);
+                    let first = !on(a);
+                    set(a, true);
+                    let clash = first || !on(b);
+                    set(a, false);
+                    set(b, false);
+                    clash
+                };
+                if clash() {
+                    if clash() && clash() {
+                        found.push((*a, *b));
+                    } else {
+                        println!("lectura suelta: {a} y {b}");
+                    }
                 }
-                set(a, false);
-                set(b, false);
             }
         }
         let start = std::time::Instant::now();

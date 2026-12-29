@@ -29,6 +29,12 @@ pub struct State {
     pub profiles: Vec<profiles::Profile>,
     /// Los perfiles han cambiado y hay que guardarlos.
     pub save_profiles: bool,
+    /// Ventilador y potencia segun el driver.
+    pub tuning: Option<gpu::Tuning>,
+    /// Cambios preparados en pantalla y aun sin aplicar.
+    pub draft: Option<gpu::Tune>,
+    /// Lo que el usuario ha confirmado.
+    pub tune: Option<gpu::TuneRequest>,
     /// Ruta del juego cuyo perfil esta puesto.
     pub playing: Option<String>,
     pub quit: bool,
@@ -189,6 +195,19 @@ fn session(state: &Mutex<State>, ctx: &egui::Context) -> Option<String> {
             drop(s);
             ctx.request_repaint();
         }
+        let tune = lock(state).tune.take();
+        if let Some(t) = tune {
+            let notice = match (gpu.tune(&t), &t) {
+                (Err(e), _) => e,
+                (Ok(()), gpu::TuneRequest::Reset) => "La gráfica está en valores de fábrica".into(),
+                (Ok(()), _) => "Ajuste aplicado".into(),
+            };
+            let (tuning, features) = (gpu.read_tuning(), gpu.features());
+            let mut s = lock(state);
+            (s.notice, s.tuning, s.features, s.draft) = (Some(notice), tuning, features, None);
+            drop(s);
+            ctx.request_repaint();
+        }
         let visible = window::is_visible();
         if Instant::now() >= next_metrics && (log.is_some() || visible) {
             next_metrics = Instant::now() + Duration::from_secs_f32(interval);
@@ -204,16 +223,16 @@ fn session(state: &Mutex<State>, ctx: &egui::Context) -> Option<String> {
             // Ni el driver ni el disco se tocan con el estado bloqueado: la ventana no debe esperarlos.
             let written = log.map_or(Ok(()), |file| metrics.write_csv(&mut &*file));
             let stale = last_features.is_none_or(|t| wanted && t.elapsed() > Duration::from_secs(5));
-            let features = stale.then(|| gpu.features());
+            let features = stale.then(|| (gpu.features(), gpu.read_tuning()));
             let mut s = lock(state);
             if let Err(e) = written {
                 (s.log, s.notice) = (None, Some(format!("Se detuvo el registro: {e}")));
             }
             // Con un cambio recien pedido, esta lectura ya es antigua.
-            if let Some(f) = features
+            if let Some((f, t)) = features
                 && s.requests.is_empty()
             {
-                s.features = f;
+                (s.features, s.tuning) = (f, t);
                 last_features = Some(Instant::now());
             }
             if s.history.len() == HISTORY {

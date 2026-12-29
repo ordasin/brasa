@@ -81,6 +81,59 @@ const FORMATS: &[(i32, &str)] = &[
 pub const CUSTOM_COLOR: &str = "Color personalizado";
 pub const SHADER_CACHE: &str = "Borrar caché de sombreadores";
 
+/// Ventilador y potencia. Se aplican juntos y solo cuando el usuario lo confirma.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Tune {
+    /// Puntos (temperatura en °C, velocidad en %).
+    pub curve: Vec<(i32, i32)>,
+    pub zero_rpm: Option<bool>,
+    pub power: Option<i32>,
+}
+/// Lo que hay puesto y lo que el driver permite.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Tuning {
+    pub now: Tune,
+    pub temps: (i32, i32),
+    pub speeds: (i32, i32),
+    pub powers: (i32, i32),
+    pub factory: bool,
+}
+/// Grados que el driver exige entre dos puntos. La curva de fabrica de la RX 6600 no lo cumple.
+pub const FAN_GAP: i32 = 5;
+/// Separa los puntos demasiado juntos hacia el lado frio: asi nunca se enfria menos que antes.
+pub fn space_curve(curve: &mut [(i32, i32)], coldest: i32) {
+    for i in (0..curve.len().saturating_sub(1)).rev() {
+        curve[i].0 = curve[i].0.min(curve[i + 1].0 - FAN_GAP).max(coldest);
+    }
+    for i in 1..curve.len() {
+        curve[i].0 = curve[i].0.max(curve[i - 1].0 + FAN_GAP);
+    }
+}
+impl Tuning {
+    /// Rechaza lo que el driver no permite y las curvas que enfrian menos cuanto mas calor hay.
+    pub fn check(&self, t: &Tune) -> Result<(), String> {
+        let within = |v: i32, r: (i32, i32)| (r.0..=r.1).contains(&v);
+        if t.curve.len() != self.now.curve.len() || t.zero_rpm.is_some() != self.now.zero_rpm.is_some() || t.power.is_some() != self.now.power.is_some() {
+            return Err("Esta gráfica no admite ese ajuste".into());
+        }
+        if !t.curve.iter().all(|p| within(p.0, self.temps) && within(p.1, self.speeds)) || t.power.is_some_and(|p| !within(p, self.powers)) {
+            return Err("Hay un valor fuera de lo que permite el driver".into());
+        }
+        if t.curve.windows(2).any(|w| w[1].0 <= w[0].0 || w[1].1 < w[0].1) {
+            return Err("La velocidad del ventilador no puede bajar al subir la temperatura".into());
+        }
+        if t.curve != self.now.curve && t.curve.windows(2).any(|w| w[1].0 - w[0].0 < FAN_GAP) {
+            return Err(format!("Entre dos puntos de la curva tiene que haber al menos {FAN_GAP} °C"));
+        }
+        Ok(())
+    }
+}
+#[derive(Clone, Debug, PartialEq)]
+pub enum TuneRequest {
+    Apply(Tune),
+    Reset,
+}
+
 /// Lista de opciones. Con menos de dos no hay nada que elegir.
 fn choice(label: &'static str, value: Option<i32>, options: Choices) -> Option<Level> {
     let value = value.filter(|_| options.len() > 1)?;
@@ -474,7 +527,17 @@ impl Gpu {
             "Escalado por enteros" => put!(GetIntegerScaling),
             _ => return Err(format!("«{name}» no se puede cambiar todavía")),
         };
-        done(r)
+        done(r)?;
+        // A veces el driver responde que si y no lo cumple: se espera un poco y se comprueba.
+        for _ in 0..10 {
+            let mut now = vec![];
+            self.displays(&mut now);
+            if now.iter().any(|f| f.group == group && f.name == name && f.enabled == Some(on)) {
+                return Ok(());
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        Err("El driver aceptó la orden, pero no la ha aplicado. Prueba a cambiarlo en Adrenalin o a reiniciar el equipo".into())
     }
 
     pub fn features(&self) -> Vec<Feature> {
@@ -665,6 +728,114 @@ impl Gpu {
         }
     }
 
+    pub fn read_tuning(&self) -> Option<Tuning> {
+        let s = com!(self.adlx, GetGPUTuningServices)?;
+        let g = self.gpu.raw();
+        let mut t = Tuning { factory: get!(s, IsAtFactory, g)?, ..Default::default() };
+        if let Some(x) = com!(s, GetManualFanTuning, g).and_then(|x| x.cast::<IADLXManualFanTuning>()) {
+            // SAFETY: los dos destinos viven durante la llamada y la firma viene de las cabeceras oficiales.
+            let (ok, speed, temp) = unsafe {
+                let (mut speed, mut temp) = (std::mem::zeroed::<ADLX_IntRange>(), std::mem::zeroed::<ADLX_IntRange>());
+                (((*(*x.raw()).vt).GetFanTuningRanges)(x.raw(), &mut speed, &mut temp), speed, temp)
+            };
+            if ok == 0 {
+                (t.speeds, t.temps) = ((speed.minValue, speed.maxValue), (temp.minValue, temp.maxValue));
+                t.now.curve = com!(x, GetFanTuningStates).map(|l| Self::curve(&l)).unwrap_or_default();
+            }
+            t.now.zero_rpm = get!(x, IsSupportedZeroRPM).filter(|on: &bool| *on).and_then(|_| get!(x, GetZeroRPMState));
+        }
+        if let Some(x) = com!(s, GetManualPowerTuning, g).and_then(|x| x.cast::<IADLXManualPowerTuning>())
+            && let Some(r) = range!(x, GetPowerLimitRange)
+        {
+            t.powers = (r.minValue, r.maxValue);
+            t.now.power = get!(x, GetPowerLimit);
+        }
+        Some(t)
+    }
+
+    fn curve(list: &Com<IADLXManualFanTuningStateList>) -> Vec<(i32, i32)> {
+        // SAFETY: la lista esta viva; `Begin` y `End` solo devuelven indices.
+        let (from, to) = unsafe { (((*(*list.raw()).vt).Begin)(list.raw()), ((*(*list.raw()).vt).End)(list.raw())) };
+        (from..to)
+            .filter_map(|i| {
+                let p = com!(list, At_ManualFanTuningStateList, i)?;
+                Some((get!(p, GetTemperature)?, get!(p, GetFanSpeed)?))
+            })
+            .collect()
+    }
+
+    /// Aplica todo o nada: si algo falla, vuelve a lo que habia.
+    pub fn tune(&self, request: &TuneRequest) -> Result<(), String> {
+        let lost = "El driver no ofrece ajustes de la gráfica";
+        let before = self.read_tuning().ok_or(lost)?;
+        let want = match request {
+            TuneRequest::Reset => {
+                let s = com!(self.adlx, GetGPUTuningServices).ok_or(lost)?;
+                // SAFETY: servicio y grafica estan vivos.
+                return done(unsafe { ((*(*s.raw()).vt).ResetToFactory)(s.raw(), self.gpu.raw()) });
+            }
+            TuneRequest::Apply(t) => t,
+        };
+        before.check(want)?;
+        let mut result = self.write_tuning(&before.now, want, false);
+        if result.is_ok() && self.read_tuning().is_none_or(|t| t.now != *want) {
+            result = Err("El driver no guardó los valores pedidos".into());
+        }
+        let Err(e) = result else { return Ok(()) };
+        let undo = if before.factory { self.tune(&TuneRequest::Reset) } else { self.read_tuning().ok_or(lost.into()).and_then(|now| self.write_tuning(&now.now, &before.now, true)) };
+        Err(match undo {
+            Ok(()) => format!("{e}. Se ha dejado como estaba"),
+            Err(u) => format!("{e}. Tampoco se pudo deshacer: {u}. Pulsa «Valores de fábrica»"),
+        })
+    }
+
+    /// Escribe solo lo que cambia. `known` es para devolver una curva que el propio driver ya tenia:
+    /// su comprobacion rechaza hasta la de fabrica.
+    fn write_tuning(&self, now: &Tune, want: &Tune, known: bool) -> Result<(), String> {
+        let missing = "El driver no ofrece este ajuste";
+        let s = com!(self.adlx, GetGPUTuningServices).ok_or(missing)?;
+        let g = self.gpu.raw();
+        if now.curve != want.curve || now.zero_rpm != want.zero_rpm {
+            let x = com!(s, GetManualFanTuning, g).and_then(|x| x.cast::<IADLXManualFanTuning>()).ok_or(missing)?;
+            let p = x.raw();
+            if now.curve != want.curve {
+                // La lista vacia ya trae los puntos; solo se rellenan.
+                let list = com!(x, GetEmptyFanTuningStates).ok_or(missing)?;
+                for (i, (temp, speed)) in want.curve.iter().enumerate() {
+                    let point = com!(list, At_ManualFanTuningStateList, i as u32).ok_or(missing)?;
+                    let q = point.raw();
+                    // SAFETY: el punto pertenece a la lista, que sigue viva.
+                    unsafe {
+                        done(((*(*q).vt).SetTemperature)(q, *temp))?;
+                        done(((*(*q).vt).SetFanSpeed)(q, *speed))?;
+                    }
+                }
+                let mut bad = -1;
+                // SAFETY: la lista y `bad` viven durante las llamadas.
+                unsafe {
+                    if !known {
+                        let r = ((*(*p).vt).IsValidFanTuningStates)(p, list.raw(), &mut bad);
+                        if bad != -1 {
+                            return Err(format!("El driver no acepta el punto {} de la curva", bad + 1));
+                        }
+                        done(r)?;
+                    }
+                    done(((*(*p).vt).SetFanTuningStates)(p, list.raw()))?;
+                }
+            }
+            if let Some(on) = want.zero_rpm.filter(|on| now.zero_rpm != Some(*on)) {
+                // SAFETY: `p` sigue viva.
+                done(unsafe { ((*(*p).vt).SetZeroRPMState)(p, on) })?;
+            }
+        }
+        if let Some(v) = want.power.filter(|v| now.power != Some(*v)) {
+            let x = com!(s, GetManualPowerTuning, g).and_then(|x| x.cast::<IADLXManualPowerTuning>()).ok_or(missing)?;
+            // SAFETY: `x` esta viva y el valor ya se comprobo contra el rango del driver.
+            done(unsafe { ((*(*x.raw()).vt).SetPowerLimit)(x.raw(), v) })?;
+        }
+        Ok(())
+    }
+
     fn tuning(&self, out: &mut Vec<Feature>) {
         let Some(s) = com!(self.adlx, GetGPUTuningServices) else { return };
         let g = self.gpu.raw();
@@ -735,6 +906,102 @@ fn display_group(i: u32, d: &Com<IADLXDisplay>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unsafe_tuning_is_refused() {
+        let now = Tune { curve: vec![(40, 20), (60, 40), (80, 80)], zero_rpm: Some(true), power: Some(0) };
+        let t = Tuning { now: now.clone(), temps: (25, 100), speeds: (15, 100), powers: (-6, 20), factory: true };
+        assert!(t.check(&now).is_ok());
+        let with = |f: fn(&mut Tune)| {
+            let mut n = now.clone();
+            f(&mut n);
+            t.check(&n)
+        };
+        assert!(with(|n| n.power = Some(20)).is_ok());
+        assert!(with(|n| n.power = Some(21)).is_err());
+        assert!(with(|n| n.power = None).is_err());
+        assert!(with(|n| n.curve[2].1 = 30).is_err(), "baja con el calor");
+        assert!(with(|n| n.curve[1].0 = 40).is_err(), "temperatura repetida");
+        assert!(with(|n| n.curve[0].1 = 0).is_err(), "por debajo del minimo");
+        assert!(with(|n| n.curve.truncate(2)).is_err());
+        assert!(with(|n| n.curve[1].0 = 76).is_err(), "demasiado juntos");
+        let mut factory = [(30, 30), (50, 44), (54, 58), (58, 72), (65, 100)];
+        space_curve(&mut factory, 25);
+        assert_eq!(factory, [(30, 30), (48, 44), (53, 58), (58, 72), (65, 100)]);
+        let mut cold = [(25, 30), (26, 40), (27, 50)];
+        space_curve(&mut cold, 25);
+        assert_eq!(cold, [(25, 30), (30, 40), (35, 50)]);
+    }
+
+    /// Lo que dice `set` tiene que coincidir con lo que queda puesto. La pantalla puede parpadear.
+    #[test]
+    #[ignore]
+    fn display_switch_tells_the_truth() {
+        let g = Gpu::open().unwrap();
+        let find = || g.features().into_iter().find(|f| f.name == "Escalado por GPU").unwrap();
+        let before = find();
+        for on in [before.enabled == Some(false), before.enabled == Some(true)] {
+            let said = g.set(&before.group, before.name, Change::On(on));
+            println!("pido {on}: {said:?}, queda {:?}", find().enabled);
+            assert_eq!(said.is_ok(), find().enabled == Some(on));
+        }
+        assert_eq!(find().enabled, before.enabled);
+    }
+
+    /// Cambios pequenos de verdad. Solo corre si la grafica esta de fabrica, para poder dejarla igual.
+    #[test]
+    #[ignore]
+    fn tuning_reaches_the_driver() {
+        let g = Gpu::open().unwrap();
+        let before = g.read_tuning().unwrap();
+        assert!(before.factory, "hay ajustes propios: no se tocan");
+        let mut wants = vec![];
+        for power in [-2, 2] {
+            wants.push(Tune { power: Some(power), ..before.now.clone() });
+        }
+        wants.push(Tune { zero_rpm: before.now.zero_rpm.map(|on| !on), ..before.now.clone() });
+        let mut curve = before.now.curve.clone();
+        curve[1].1 += 3;
+        space_curve(&mut curve, before.temps.0);
+        println!("curva separada: {curve:?}");
+        // Dos puntos con la misma velocidad y justo en la separacion minima tambien valen.
+        let mut flat = curve.clone();
+        flat[2].1 = flat[1].1;
+        wants.push(Tune { curve: flat, ..before.now.clone() });
+        wants.push(Tune { curve: curve.clone(), ..before.now.clone() });
+        wants.push(Tune { curve, zero_rpm: Some(false), power: Some(1) });
+        let mut seen = vec![];
+        for w in &wants {
+            let done = g.tune(&TuneRequest::Apply(w.clone()));
+            let now = g.read_tuning().unwrap();
+            println!("{done:?} fabrica {} -> {:?}", now.factory, now.now);
+            seen.push(done.is_ok() && now.now == *w && !now.factory);
+        }
+        let refused = g.tune(&TuneRequest::Apply(Tune { power: Some(99), ..before.now.clone() }));
+        let reset = g.tune(&TuneRequest::Reset);
+        let after = g.read_tuning().unwrap();
+        println!("rechazo {refused:?}\nfabrica {reset:?} {after:?}");
+        assert_eq!(after, before);
+        assert!(refused.is_err() && seen.iter().all(|ok| *ok), "{seen:?}");
+    }
+
+    /// Solo lee.
+    #[test]
+    #[ignore]
+    fn shows_tuning() {
+        let g = Gpu::open().unwrap();
+        println!("{:#?}", g.read_tuning());
+        let s = com!(g.adlx, GetGPUTuningServices).unwrap();
+        let x = com!(s, GetManualFanTuning, g.gpu.raw()).and_then(|x| x.cast::<IADLXManualFanTuning>()).unwrap();
+        let p = com!(s, GetManualPowerTuning, g.gpu.raw()).and_then(|x| x.cast::<IADLXManualPowerTuning>()).unwrap();
+        let more: [(&str, Option<bool>); 4] = [
+            ("acustico", get!(x, IsSupportedMinAcousticLimit)),
+            ("minimo", get!(x, IsSupportedMinFanSpeed)),
+            ("objetivo", get!(x, IsSupportedTargetFanSpeed)),
+            ("tdc", get!(p, IsSupportedTDCLimit)),
+        ];
+        println!("{more:?} lista vacia {:?}", com!(x, GetEmptyFanTuningStates).map(|l| Gpu::curve(&l)));
+    }
 
     #[test]
     #[ignore]
